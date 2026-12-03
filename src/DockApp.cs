@@ -48,12 +48,29 @@ namespace MyDock
         [STAThread]
         private static void Main()
         {
+            // 启动痕迹：开机自启没起来时，靠这行判断是"没被调用"还是"起来了又退了"
+            try { Log.Write("boot pid=" + Process.GetCurrentProcess().Id + " args=" + string.Join(" ", Environment.GetCommandLineArgs())); }
+            catch { }
+
             bool created = false;
-            using (Mutex m = new Mutex(true, "Global\\MyDock_SingleInstance_2026", out created))
+            Mutex mut = null;
+            // Global\ 命名对象在受限令牌下可能创建失败（UnauthorizedAccessException），
+            // 失败就退回 Local\，绝不因为互斥体异常导致整个程序起不来
+            try { mut = new Mutex(true, "Global\\MyDock_SingleInstance_2026", out created); }
+            catch
             {
-                if (!created) return;
+                try { mut = new Mutex(true, "Local\\MyDock_SingleInstance_2026", out created); }
+                catch { created = true; }
+            }
+            using (mut)
+            {
+                if (!created) { Log.Write("boot 已有实例在运行，本进程退出"); return; }
                 Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) { Log.Write("THREAD EXC: " + e.Exception); };
-                AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) { Log.Write("UNHANDLED: " + e.ExceptionObject); };
+                AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
+                {
+                    Log.Write("UNHANDLED: " + e.ExceptionObject);
+                    try { TaskbarCtl.Restore(); } catch { }     // 崩了也要把任务栏放回来
+                };
                 try { SetProcessDPIAware(); }
                 catch { }
                 // 把系统定时器精度提到 1ms，动画才能真正跑满帧
@@ -417,19 +434,126 @@ namespace MyDock
         public float HFrom;          // 本段动画起点
         public int HStart;           // 本段动画起始时刻（ms）
         private readonly Bitmap _disc;
+        private Bitmap _refl;        // macOS 模板：图标（含浅色外壳）的倒影，已垂直翻转 + 压扁 + alpha 渐变
 
         public DockItem(string path, Image img, int size)
+            : this(path, img, size, false) { }
+
+        public DockItem(string path, Image img, int size, bool mac)
         {
             TargetPath = path;
             // 圆盘按“悬停放大后的最大尺寸”烘焙（含回弹的 5% 余量）：放大时接近 1:1 贴图，不发虚
             int bake = (int)Math.Ceiling(size * (1f + HOVER_ZOOM * 1.08f));
             if (bake < size) bake = size;
-            _disc = MakeDisc(img, TintOf(img), bake);
+            _disc = mac ? MakeMacTile(img, bake) : MakeDisc(img, TintOf(img), bake);
+            if (mac && _disc != null) _refl = MakeReflection(_disc);
         }
+
+        // 倒影：与图标 1:1 的完整镜像（不压扁），只让顶部 REFLECT_H 那一截可见、并线性淡到全透明
+        public const float REFLECT_H = 0.40f;
 
         public bool Hit(Point p) { return R.Contains(p); }
 
         public Bitmap Disc { get { return _disc; } }
+
+        // ------------------------------------------------------------ macOS 图标：浅色圆角外壳 + 内嵌图标
+        internal static GraphicsPath RoundRect(RectangleF r, float rad)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float lim = Math.Min(r.Width, r.Height) / 2f;
+            if (rad < 0f) rad = 0f;
+            if (rad > lim) rad = lim;
+            float d = rad * 2f;
+            if (d <= 0.01f) { p.AddRectangle(r); return p; }
+            p.AddArc(r.X, r.Y, d, d, 180f, 90f);
+            p.AddArc(r.Right - d, r.Y, d, d, 270f, 90f);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0f, 90f);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90f, 90f);
+            p.CloseFigure();
+            return p;
+        }
+
+        private static Bitmap MakeMacTile(Image src, int size)
+        {
+            if (src == null || size <= 0) return null;
+            Bitmap bmp = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.Transparent);
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+
+                    // 外壳：米白圆角方片，圆角约为边长的 22%（macOS squircle 观感）
+                    using (GraphicsPath shell = RoundRect(new RectangleF(0.5f, 0.5f, size - 1f, size - 1f), size * 0.225f))
+                    {
+                        using (SolidBrush sb = new SolidBrush(Color.FromArgb(236, 249, 247, 244)))
+                            g.FillPath(sb, shell);
+                    }
+
+                    // 图标本体缩进一圈，再按同样的圆角裁进去
+                    float pad = size * 0.078f;
+                    RectangleF inner = new RectangleF(pad, pad, size - pad * 2f, size - pad * 2f);
+                    GraphicsState st = g.Save();
+                    using (GraphicsPath clip = RoundRect(inner, inner.Width * 0.19f))
+                    {
+                        g.SetClip(clip, CombineMode.Replace);
+                        g.DrawImage(src, inner);
+                    }
+                    g.Restore(st);
+                }
+            }
+            catch { }
+            return bmp;
+        }
+
+        // 倒影：原尺寸垂直翻转（1:1，不压缩），只在顶部一截做 alpha 淡出，其余全透明
+        private static Bitmap MakeReflection(Bitmap tile)
+        {
+            if (tile == null) return null;
+            int w = tile.Width, h = tile.Height;
+            int vis = Math.Max(2, (int)Math.Round(h * REFLECT_H));
+            Bitmap refl = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try
+            {
+                using (Graphics g = Graphics.FromImage(refl))
+                {
+                    g.Clear(Color.Transparent);
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+                    g.TranslateTransform(0f, h);
+                    g.ScaleTransform(1f, -1f);
+                    g.DrawImage(tile, 0f, 0f, w, h);
+                }
+
+                System.Drawing.Imaging.BitmapData bd = refl.LockBits(new Rectangle(0, 0, w, h),
+                    System.Drawing.Imaging.ImageLockMode.ReadWrite, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                int bytes = Math.Abs(bd.Stride) * h;
+                byte[] buf = new byte[bytes];
+                System.Runtime.InteropServices.Marshal.Copy(bd.Scan0, buf, 0, bytes);
+                for (int y = 0; y < h; y++)
+                {
+                    // 贴图标那侧（y=0）最实，到 vis 处刚好归零；再往下整片抹掉
+                    float f;
+                    if (y < vis) f = 0.44f * (1f - y / (float)vis);
+                    else f = 0f;
+                    int row = y * bd.Stride;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int i = row + x * 4 + 3;         // BGRA 的 A
+                        buf[i] = (byte)(buf[i] * f);
+                    }
+                }
+                System.Runtime.InteropServices.Marshal.Copy(buf, 0, bd.Scan0, bytes);
+                refl.UnlockBits(bd);
+            }
+            catch { }
+            return refl;
+        }
 
         // 取图标自身的平均色，作为圆形底盘的颜色（透明底图标也不会露出方角）
         private static Color TintOf(Image img)
@@ -538,7 +662,7 @@ namespace MyDock
         public const float HOVER_ZOOM = 0.28f;
 
         // k = 本帧的缩放倍数（1 为常态，由悬停进度驱动）；shift = 沿栏方向的位移（邻居被“推开”的涟漪）
-        public void Paint(Graphics g, int size, float alpha, float k, float shift, bool vert)
+        public void Paint(Graphics g, int size, float alpha, float k, float shift, bool vert, bool mac)
         {
             if (_disc == null || alpha <= 0.01f) return;
             float a = alpha > 1f ? 1f : alpha;
@@ -546,6 +670,24 @@ namespace MyDock
             float d = size * k;
             float dx = R.X + (size - d) * 0.5f + (vert ? 0f : shift);
             float dy = R.Y + (size - d) * 0.5f + (vert ? shift : 0f);
+
+            // macOS 模板：倒影先画，1:1 完整镜像，超出可见高度的那部分本来就是透明的
+            if (mac && _refl != null)
+            {
+                int iw = (int)Math.Round(d);
+                int ih = iw;
+                if (iw > 0)
+                {
+                    using (ImageAttributes ia2 = new ImageAttributes())
+                    {
+                        ColorMatrix cm2 = new ColorMatrix();
+                        cm2.Matrix33 = a;
+                        ia2.SetColorMatrix(cm2, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+                        g.DrawImage(_refl, new Rectangle((int)Math.Round(dx), (int)Math.Round(dy + d + 1f), iw, ih),
+                                    0f, 0f, (float)_refl.Width, (float)_refl.Height, GraphicsUnit.Pixel, ia2);
+                    }
+                }
+            }
 
             using (ImageAttributes ia = new ImageAttributes())
             {
@@ -568,6 +710,7 @@ namespace MyDock
         public void Dispose()
         {
             if (_disc != null) _disc.Dispose();
+            if (_refl != null) _refl.Dispose();
         }
 
         public void Launch()
@@ -599,7 +742,8 @@ namespace MyDock
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
-            TopMost = true;
+            // 不自己置顶：靠 Owner 关系跟着 Dock 的 z 序走，Dock 被窗口盖住时它也该被盖住
+            TopMost = false;
             DoubleBuffered = false;
         }
 
@@ -613,7 +757,6 @@ namespace MyDock
                 cp.ExStyle |= 0x00000080;   // WS_EX_TOOLWINDOW
                 cp.ExStyle |= 0x08000000;   // WS_EX_NOACTIVATE
                 cp.ExStyle |= 0x00080000;   // WS_EX_LAYERED
-                cp.ExStyle |= 0x00000008;   // WS_EX_TOPMOST
                 return cp;
             }
         }
@@ -648,7 +791,6 @@ namespace MyDock
         public void ShowNoActivate()
         {
             Visible = true;
-            RaiseTopMost();
             Render();
         }
 
@@ -657,12 +799,9 @@ namespace MyDock
             Visible = false;
         }
 
-        private void RaiseTopMost()
-        {
-            if (!IsHandleCreated) return;
-            try { SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); }
-            catch { }
-        }
+        // 以前这里会把气泡顶到所有窗口之上，导致 Dock 被别的窗口盖住时名字还飘在人家窗口上。
+        // 现在气泡是 Dock 的 owned window，z 序天生跟着 Dock，这里不再需要任何置顶动作。
+        private void RaiseTopMost() { }
 
         // 小圆角气泡：柔阴影 + 细描边 + 跟随系统深浅色，和右键菜单同一套语言
         private void Render()
@@ -762,6 +901,554 @@ namespace MyDock
     }
 
     // ---------------------------------------------------------------- 主体
+    // ---------------------------------------------------------------- 系统任务栏开关
+    // 把 Shell_TrayWnd 整条搬出屏幕外，并把可用工作区扩到全屏：这样贴底边的 Dock 才能
+    // 真正落到屏幕最底，最大化窗口也不会在底部空出一条任务栏的高度。
+    // 需要看托盘/输入法时由 Dock 临时召回（DockForm.OnTick 里的右下角热区）。
+    internal static class TaskbarCtl
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left, Top, Right, Bottom; }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindow(string cls, string title);
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr h);
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr h, int cmd);
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumProc cb, IntPtr p);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct APPBARDATA
+        {
+            public int cbSize;
+            public IntPtr hWnd;
+            public uint uCallbackMessage;
+            public uint uEdge;
+            public RECT rc;
+            public IntPtr lParam;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint SHAppBarMessage(uint msg, ref APPBARDATA data);
+
+        private delegate bool EnumProc(IntPtr h, IntPtr p);
+
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+
+        private const uint ABM_GETSTATE = 0x0004;
+        private const uint ABM_SETSTATE = 0x000A;
+        private const uint ABS_AUTOHIDE = 0x1;
+
+        private static readonly List<IntPtr> _bar = new List<IntPtr>();
+        private static readonly List<Rectangle> _rect = new List<Rectangle>();
+        private static uint _appState = uint.MaxValue;   // 隐藏前任务栏的真实 AppBar 状态
+        private static bool _appSaved;
+        private static bool _hidden;
+        private static int _graceUntil;
+
+        public static bool Hidden { get { return _hidden; } }
+
+        private static string StateFile
+        {
+            get
+            {
+                string dir = ".";
+                try { dir = System.IO.Path.GetDirectoryName(Application.ExecutablePath); } catch { }
+                return System.IO.Path.Combine(dir, "tbar_orig.txt");
+            }
+        }
+
+        private static APPBARDATA Make(IntPtr h)
+        {
+            APPBARDATA d = new APPBARDATA();
+            d.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
+            d.hWnd = h;
+            return d;
+        }
+
+        private static uint GetState()
+        {
+            try
+            {
+                IntPtr h = FindWindow("Shell_TrayWnd", null);
+                if (h == IntPtr.Zero) return uint.MaxValue;
+                APPBARDATA d = Make(h);
+                return SHAppBarMessage(ABM_GETSTATE, ref d);
+            }
+            catch { return uint.MaxValue; }
+        }
+
+        private static void SetState(uint s)
+        {
+            try
+            {
+                IntPtr h = FindWindow("Shell_TrayWnd", null);
+                if (h == IntPtr.Zero) return;
+                APPBARDATA d = Make(h);
+                d.lParam = (IntPtr)(int)s;
+                SHAppBarMessage(ABM_SETSTATE, ref d);
+            }
+            catch { }
+        }
+
+        private static void SaveState(uint s)
+        {
+            try { System.IO.File.WriteAllText(StateFile, s.ToString()); } catch { }
+        }
+
+        private static void DeleteState()
+        {
+            try { if (System.IO.File.Exists(StateFile)) System.IO.File.Delete(StateFile); } catch { }
+        }
+
+        // 上次被强杀留下的「自动隐藏 + 工作区全屏」善后：把 AppBar 状态改回原样
+        public static void RepairLeftover()
+        {
+            try
+            {
+                string f = StateFile;
+                if (!System.IO.File.Exists(f)) return;
+                uint s;
+                if (!uint.TryParse(System.IO.File.ReadAllText(f).Trim(), out s)) { DeleteState(); return; }
+                SetState(s);
+                _appState = s;
+                _appSaved = false;
+                IntPtr h = FindWindow("Shell_TrayWnd", null);
+                if (h != IntPtr.Zero) ShowWindow(h, 5);
+                DeleteState();
+                Log.Write("taskbar leftover repaired appstate=" + s);
+            }
+            catch { }
+        }
+
+        // 找主任务栏和所有副屏任务栏，记下它们原来的位置
+        public static bool Capture()
+        {
+            _bar.Clear(); _rect.Clear();
+            IntPtr main = FindWindow("Shell_TrayWnd", null);
+            if (main != IntPtr.Zero) Add(main);
+            try
+            {
+                EnumWindows(delegate(IntPtr h, IntPtr p)
+                {
+                    StringBuilder sb = new StringBuilder(256);
+                    GetClassName(h, sb, 256);
+                    if (sb.ToString() == "Shell_SecondaryTrayWnd") Add(h);
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return _bar.Count > 0;
+        }
+
+        private static void Add(IntPtr h)
+        {
+            RECT r = new RECT();
+            if (!GetWindowRect(h, out r)) return;
+            int w = r.Right - r.Left, ch = r.Bottom - r.Top;
+            if (w < 16 || ch < 8) return;          // 空壳/隐藏的任务栏不要
+            _bar.Add(h);
+            _rect.Add(new Rectangle(r.Left, r.Top, w, ch));
+        }
+
+        // 隐藏：光把窗口藏起来不够 —— 任务栏的 AppBar 仍然登记在屏幕底部，
+        // 最大化窗口底下会空出一条。必须让它进入「自动隐藏」态，AppBar 才会把空间让出来，
+        // 工作区才真的铺满全屏；然后再 SW_HIDE，让它连鼠标触边都不冒头。
+        public static bool Hide()
+        {
+            try
+            {
+                RepairLeftover();            // 先清上次遗留，别把 auto-hide 误记成「原值」
+                if (!Capture()) return false;
+
+                if (!_appSaved)
+                {
+                    uint s = GetState();
+                    if (s != uint.MaxValue)
+                    {
+                        _appState = s;
+                        _appSaved = true;
+                        SaveState(s);
+                    }
+                }
+                if (_appSaved) SetState(_appState | ABS_AUTOHIDE);
+
+                for (int i = 0; i < _bar.Count; i++)
+                {
+                    if (!IsWindow(_bar[i])) continue;
+                    ShowWindow(_bar[i], 0);      // SW_HIDE
+                }
+                _hidden = true;
+                _graceUntil = Environment.TickCount + 1500;
+                Log.Write("taskbar hidden bars=" + _bar.Count + " appstate=" + _appState);
+                return true;
+            }
+            catch (Exception ex) { Log.Write("taskbar hide err: " + ex.Message); return false; }
+        }
+
+        // 召回：临时露一下。保持「自动隐藏」态，所以不会动工作区（后台窗口不会抽一下），
+        // 鼠标离开底边系统自己就缩回去。
+        public static void Show()
+        {
+            try
+            {
+                for (int i = 0; i < _bar.Count && i < _rect.Count; i++)
+                {
+                    if (!IsWindow(_bar[i])) continue;
+                    Rectangle r = _rect[i];
+                    SetWindowPos(_bar[i], IntPtr.Zero, r.Left, r.Top, r.Width, r.Height,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    ShowWindow(_bar[i], 5);      // SW_SHOW
+                }
+                _graceUntil = Environment.TickCount + 2000;
+                Log.Write("taskbar shown");
+            }
+            catch { }
+        }
+
+        public static void Grace(int ms) { _graceUntil = Environment.TickCount + ms; }
+
+        // 彻底还原：AppBar 状态改回原来的（工作区回到 1392），任务栏重新显示
+        public static void Restore()
+        {
+            try
+            {
+                if (!_hidden && !_appSaved) return;
+                for (int i = 0; i < _bar.Count && i < _rect.Count; i++)
+                {
+                    if (!IsWindow(_bar[i])) continue;
+                    Rectangle r = _rect[i];
+                    SetWindowPos(_bar[i], IntPtr.Zero, r.Left, r.Top, r.Width, r.Height,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    ShowWindow(_bar[i], 5);
+                }
+                if (_appSaved)
+                {
+                    SetState(_appState);
+                    _appSaved = false;
+                    DeleteState();
+                }
+                _hidden = false;
+                _graceUntil = 0;
+                Log.Write("taskbar restored appstate=" + _appState);
+            }
+            catch { }
+        }
+
+        // 任务栏自己又冒出来了（子系统会周期性重绘），或者 explorer 重启过句柄失效
+        public static void EnsureHidden()
+        {
+            if (!_hidden) return;
+            if (Environment.TickCount < _graceUntil) return;   // 召回窗口内别把它打回去
+            bool alive = false;
+            for (int i = 0; i < _bar.Count; i++)
+            {
+                if (!IsWindow(_bar[i])) continue;
+                alive = true;
+                if (IsWindowVisible(_bar[i]))
+                {
+                    ShowWindow(_bar[i], 0);
+                    Log.Write("taskbar re-hidden");
+                }
+            }
+            if (!alive)
+            {
+                _hidden = false;
+                Hide();      // 抓一遍新的句柄再藏
+            }
+        }
+
+    }
+
+    // ---------------------------------------------------------------- 启动台（Win 键替代品）
+    // 任务栏藏起来之后系统开始菜单就弹不出来了，单按 Win 键改成弹这一层应用网格。
+    internal class Launchpad : Form
+    {
+        private class App
+        {
+            public string Name;
+            public string Path;
+            public Image Icon;
+            public Rectangle R;
+        }
+
+        private const int CELL_W = 104;
+        private const int CELL_H = 106;
+        private const int ICON_SZ = 48;
+        private const int TOP = 128;
+        private const int MARGIN_X = 60;
+
+        private readonly List<App> _all = new List<App>();
+        private readonly List<App> _list = new List<App>();
+        private readonly Font _font = new Font("Microsoft YaHei UI", 9f);
+        private readonly Font _titleFont = new Font("Microsoft YaHei UI", 26f, FontStyle.Bold);
+        private readonly Font _hintFont = new Font("Microsoft YaHei UI", 10f);
+        private string _buf = "";
+        private int _sel = -1;
+        private bool _loaded;
+        private int _cols = 8;
+
+        public Launchpad()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            KeyPreview = true;
+            DoubleBuffered = true;
+            BackColor = Color.FromArgb(20, 22, 26);
+            Opacity = 0.93;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            MouseClick += delegate(object s, MouseEventArgs e) { HitTest(e.Location); };
+            KeyDown += OnKeyDown;
+            KeyPress += OnKeyPress;
+        }
+
+        public void Toggle()
+        {
+            if (Visible) HideMe();
+            else OpenMe();
+        }
+
+        public void OpenMe()
+        {
+            Rectangle b = Screen.PrimaryScreen.Bounds;
+            Bounds = b;
+            _buf = "";
+            _sel = -1;
+            if (!_loaded) LoadApps();
+            ApplyFilter();
+            Visible = true;
+            try { Activate(); } catch { }
+            Invalidate();
+            Log.Write("launchpad open apps=" + _all.Count);
+        }
+
+        public void HideMe()
+        {
+            if (!Visible) return;
+            Visible = false;
+            _buf = "";
+            _sel = -1;
+        }
+
+        private void LoadApps()
+        {
+            _loaded = true;
+            try
+            {
+                List<string> files = new List<string>();
+                string[] roots = new string[]
+                {
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu),
+                    Environment.GetFolderPath(Environment.SpecialFolder.StartMenu)
+                };
+                foreach (string root in roots)
+                {
+                    if (string.IsNullOrEmpty(root)) continue;
+                    string dir = Path.Combine(root, "Programs");
+                    if (!Directory.Exists(dir)) continue;
+                    try { files.AddRange(Directory.GetFiles(dir, "*.lnk", SearchOption.AllDirectories)); }
+                    catch { }
+                }
+                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string f in files)
+                {
+                    string nm = Path.GetFileNameWithoutExtension(f);
+                    if (string.IsNullOrEmpty(nm)) continue;
+                    if (nm.IndexOf("卸载", StringComparison.Ordinal) >= 0) continue;
+                    if (nm.IndexOf("uninstall", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    if (!seen.Add(nm)) continue;
+                    Image ic = null;
+                    try { ic = IconLoader.Load(f, ICON_SZ); }
+                    catch { }
+                    App a = new App();
+                    a.Name = nm; a.Path = f; a.Icon = ic;
+                    _all.Add(a);
+                }
+                _all.Sort(delegate(App a, App b)
+                {
+                    return string.Compare(a.Name, b.Name, StringComparison.CurrentCulture);
+                });
+            }
+            catch (Exception ex) { Log.Write("launchpad load err: " + ex.Message); }
+        }
+
+        private void ApplyFilter()
+        {
+            _list.Clear();
+            string q = _buf.Trim();
+            foreach (App a in _all)
+            {
+                if (q.Length == 0) { _list.Add(a); continue; }
+                try
+                {
+                    if (a.Name.IndexOf(q, StringComparison.CurrentCultureIgnoreCase) >= 0) _list.Add(a);
+                }
+                catch { }
+            }
+            if (_sel >= _list.Count) _sel = _list.Count - 1;
+            LayoutGrid();
+        }
+
+        private void LayoutGrid()
+        {
+            _cols = Math.Max(1, (Width - MARGIN_X * 2) / CELL_W);
+            int rows = Math.Max(1, (Height - TOP - 40) / CELL_H);
+            int cap = _cols * rows;
+            for (int i = 0; i < _list.Count && i < cap; i++)
+            {
+                int c = i % _cols, r = i / _cols;
+                int total = Math.Min(_list.Count, cap);
+                int rowCount = Math.Min(_cols, total - r * _cols);
+                int rowW = rowCount * CELL_W;
+                int x0 = (Width - rowW) / 2;
+                _list[i].R = new Rectangle(x0 + c * CELL_W, TOP + r * CELL_H, CELL_W, CELL_H);
+            }
+        }
+
+        private void HitTest(Point p)
+        {
+            for (int i = 0; i < _list.Count; i++)
+            {
+                if (_list[i].R.Contains(p))
+                {
+                    Launch(_list[i]);
+                    return;
+                }
+            }
+            HideMe();      // 点空白就收
+        }
+
+        private void Launch(App a)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(a.Path);
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+            }
+            catch (Exception ex) { Log.Write("launchpad launch err: " + ex.Message); }
+            HideMe();
+        }
+
+        private void MoveSel(int d)
+        {
+            if (_list.Count == 0) return;
+            if (_sel < 0) { _sel = 0; Invalidate(); return; }
+            int t = _sel + d;
+            if (t < 0) t = 0;
+            if (t >= _list.Count) t = _list.Count - 1;
+            _sel = t;
+            Invalidate();
+        }
+
+        private void OnKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape)
+            {
+                if (_buf.Length > 0) { _buf = ""; _sel = -1; ApplyFilter(); Invalidate(); }
+                else HideMe();
+                return;
+            }
+            if (e.KeyCode == Keys.Back)
+            {
+                if (_buf.Length > 0) { _buf = _buf.Substring(0, _buf.Length - 1); ApplyFilter(); Invalidate(); }
+                return;
+            }
+            if (e.KeyCode == Keys.Enter)
+            {
+                if (_sel >= 0 && _sel < _list.Count) Launch(_list[_sel]);
+                return;
+            }
+            if (e.KeyCode == Keys.Left) { MoveSel(-1); return; }
+            if (e.KeyCode == Keys.Right) { MoveSel(1); return; }
+            if (e.KeyCode == Keys.Up) { MoveSel(-_cols); return; }
+            if (e.KeyCode == Keys.Down) { MoveSel(_cols); return; }
+        }
+
+        private void OnKeyPress(object sender, KeyPressEventArgs e)
+        {
+            if (e.KeyChar < ' ') return;
+            _buf += e.KeyChar;
+            ApplyFilter();
+            Invalidate();
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e) { }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            try
+            {
+                g.Clear(Color.FromArgb(20, 22, 26));
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+
+                // 标题
+                TextRenderer.DrawText(g, "启动台", _titleFont, new Point(MARGIN_X, 44),
+                    Color.FromArgb(240, 244, 248), TextFormatFlags.NoPrefix);
+
+                // 搜索串 / 提示
+                string hint = _buf.Length > 0 ? "筛选：" + _buf : "开始输入可筛选 · Esc 关闭 · Enter 打开";
+                TextRenderer.DrawText(g, hint, _hintFont, new Point(MARGIN_X + 130, 62),
+                    Color.FromArgb(150, 200, 210, 220), TextFormatFlags.NoPrefix);
+
+                int cap = Math.Max(1, (Width - MARGIN_X * 2) / CELL_W) * Math.Max(1, (Height - TOP - 40) / CELL_H);
+                int shown = Math.Min(_list.Count, cap);
+                int total = _list.Count;
+
+                for (int i = 0; i < shown; i++)
+                {
+                    App a = _list[i];
+                    Rectangle r = a.R;
+                    if (r.Width <= 0) continue;
+
+                    if (i == _sel)
+                    {
+                        Rectangle hl = new Rectangle(r.X + 6, r.Y + 2, CELL_W - 12, CELL_H - 8);
+                        using (GraphicsPath p = Gfx.Round(hl, 12))
+                        using (SolidBrush b = new SolidBrush(Color.FromArgb(56, 255, 255, 255)))
+                            g.FillPath(b, p);
+                    }
+
+                    int ix = r.X + (CELL_W - ICON_SZ) / 2;
+                    if (a.Icon != null) g.DrawImage(a.Icon, ix, r.Y + 8, ICON_SZ, ICON_SZ);
+
+                    string t = a.Name;
+                    if (t.Length > 9) t = t.Substring(0, 8) + "…";
+                    TextRenderer.DrawText(g, t, _font,
+                        new Rectangle(r.X + 2, r.Y + ICON_SZ + 14, CELL_W - 4, 20),
+                        Color.FromArgb(225, 235, 240), TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix);
+                }
+
+                if (total > shown)
+                {
+                    string more = "还有 " + (total - shown) + " 项没显示，输入名字可缩小范围";
+                    TextRenderer.DrawText(g, more, _hintFont,
+                        new Point(MARGIN_X, Height - 34), Color.FromArgb(140, 190, 200, 210),
+                        TextFormatFlags.NoPrefix);
+                }
+            }
+            finally { }
+        }
+    }
+
     internal class DockForm : Form
     {
         private const int HANDLE_T = 10;   // 白条宽度（比原来粗一点，更好抓）
@@ -778,6 +1465,10 @@ namespace MyDock
         private int _bgStyle = 1;          // 背景色：0=黑 1=白 2=跟随系统（都靠 alpha 做玻璃/透明）
         private int _barPct = 25;          // 白条长度：占面板长度的百分比
         private int _alphaPct = 30;        // 背景「透明度」：0=纯色实心，30=毛玻璃（默认），100=完全不显示背景
+        private bool _macStyle;            // macOS 样式模板：无深色底卡，浅色毛玻璃 + 圆角外壳图标 + 倒影
+        private Bitmap _glass;             // 毛玻璃底：从屏幕抓到的下层画面，缩小再放大得到的模糊版
+        private long _glassAt;             // 上次抓毛玻璃的时刻（ms）
+        private Size _glassSize;           // 抓取时的面板尺寸（变了要重抓）
         private Color _tintColor = Pal.Panel;
 
         private static readonly Color PanelColor = Pal.Panel;
@@ -810,7 +1501,11 @@ namespace MyDock
         private double _statWorkSum; private int _statWorkN;
         private System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
         private DateTime _graceUntil = DateTime.MinValue;
+        private bool _fsLoose = true;   // true=任何铺满屏幕的窗口（含最大化）都不呼出；false=只拦独占全屏
         private bool _wasWant = true;
+        private bool _needLower;
+        private int _forceUntil;      // Ctrl+Alt+D 强制呼出的有效期
+        private bool _fkDown;
         private Point _dragOffset;
 
         // 连续放大（macOS Dock 手感）：_mag 是总强度 0~1，_magCoord 是光标在沿栏方向的坐标
@@ -829,6 +1524,9 @@ namespace MyDock
         private const int FRAME_MS = 10;                 // 动画帧间隔（≈100fps）
         private Rectangle _barRect;                     // 白条所在区域（自绘 + 右键命中）
         private int _barClickTick;                      // 上一次点白条的时刻，用来判定双击
+        private bool _barPending;                       // 白条按下但还没开始拖（区分双击和拖动）
+        private Point _barDownAt;
+        private int _waCheckAt;                         // 上次检查工作区的时刻
         private Rectangle _bgRect;                      // 背景底卡：只包住图标那一排，白条在它外面
         private Bitmap _buf;                            // 分层窗口的离屏画布
         private Bitmap _gloss;                          // 底卡顶部高光（带抖动，消除灰度阶梯）
@@ -892,6 +1590,7 @@ namespace MyDock
 
             BuildMenu();
             LoadSettings();
+            if (!_hideTaskbar) TaskbarCtl.RepairLeftover();   // 上次被强杀留下的 auto-hide 善后
             UpdateWorkArea();
             ApplyLook();
 
@@ -902,6 +1601,8 @@ namespace MyDock
             _wantShow = true;
             _wantBar = true;
             _graceUntil = DateTime.Now.AddMilliseconds(2600);
+            if (_hideTaskbar) TaskbarCtl.Hide();
+            if (_clockOn) { _batteryLog = FindBatteryLog(); RefreshClock(); }
             UpdateWorkArea();
             ApplyPosition();
 
@@ -989,6 +1690,7 @@ namespace MyDock
         [DllImport("user32.dll")]
         private static extern IntPtr SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
 
         // ---- z 序：按 EnumWindows 的 z 序（从最上层往下）找桌面/壁纸层
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr param);
@@ -1054,6 +1756,26 @@ namespace MyDock
 
                 if (anchor != IntPtr.Zero)
                     SetWindowPos(Handle, anchor, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            catch { }
+        }
+
+        /// <summary>升起时置顶：像 macOS Dock 一样浮在所有窗口之上，否则贴到屏幕底会被最大化窗口盖住。</summary>
+        private void RaiseForShow()
+        {
+            if (_menu != null && _menu.Visible) return;
+            try { SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+            catch { }
+        }
+
+        /// <summary>收起后降回壁纸层：不挡住任何窗口。</summary>
+        private void LowerWhenHidden()
+        {
+            if (_menu != null && _menu.Visible) return;
+            try
+            {
+                SetWindowPos(Handle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                AssertTopMost();
             }
             catch { }
         }
@@ -1135,6 +1857,56 @@ namespace MyDock
             return b;
         }
 
+        // ------------------------------------------------------------ 毛玻璃底：抓屏 + 缩小放大近似高斯模糊
+        // 分层窗口（UpdateLayeredWindow）不支持 DWM 的 blur-behind，所以只能自己“拍”一张下层画面做模糊。
+        // 只在 Dock 完全收起（整窗几乎全透明、GDI 截屏能透过它看到真实桌面）时抓，避免拍到自己的图标。
+        private void RefreshGlass()
+        {
+            Rectangle br = _bgRect;
+            if (br.Width < 8 || br.Height < 8) return;
+            Rectangle scr = new Rectangle(Left + br.X, Top + br.Y, br.Width, br.Height);
+            Rectangle sb = Screen.FromRectangle(scr).Bounds;
+            Rectangle clip = Rectangle.Intersect(scr, sb);
+            if (clip.Width < 8 || clip.Height < 8) return;
+            int offX = clip.X - scr.X, offY = clip.Y - scr.Y;
+            try
+            {
+                Bitmap shot = new Bitmap(clip.Width, clip.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                using (Graphics g = Graphics.FromImage(shot))
+                    g.CopyFromScreen(clip.X, clip.Y, 0, 0, clip.Size, CopyPixelOperation.SourceCopy);
+
+                // 缩到 1/16 再双三次放大回去，就是一片柔和的色块（近似高斯模糊）
+                int sw = Math.Max(2, clip.Width / 16), sh = Math.Max(2, clip.Height / 16);
+                Bitmap small = new Bitmap(sw, sh, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                using (Graphics g = Graphics.FromImage(small))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.DrawImage(shot, new Rectangle(0, 0, sw, sh), 0, 0, shot.Width, shot.Height, GraphicsUnit.Pixel);
+                }
+                shot.Dispose();
+
+                Bitmap big = new Bitmap(clip.Width, clip.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                using (Graphics g = Graphics.FromImage(big))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+                    g.DrawImage(small, new Rectangle(0, 0, clip.Width, clip.Height), 0, 0, sw, sh, GraphicsUnit.Pixel);
+                }
+                small.Dispose();
+
+                if (_glass != null) _glass.Dispose();
+                _glass = new Bitmap(br.Width, br.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                using (Graphics g = Graphics.FromImage(_glass))
+                    g.DrawImage(big, offX, offY);
+                big.Dispose();
+                _glassSize = new Size(br.Width, br.Height);
+                _glassAt = Environment.TickCount;
+            }
+            catch { }
+        }
+
         private void Render()
         {
             if (!IsHandleCreated || Width <= 0 || Height <= 0) return;
@@ -1159,10 +1931,67 @@ namespace MyDock
                     float aBar = Ease(_tb);
 
                     // 面板底（无背景模式不画）：只包住图标那一排，白条独立待在它外面
-                    if (aPanel > 0.01f && _alphaPct < 100)
+                    if (aPanel > 0.01f && (_alphaPct < 100 || _macStyle))
                     {
                         Rectangle r = _bgRect;
                         if (r.Width < 4 || r.Height < 4) r = new Rectangle(0, 0, Width - 1, Height - 1);
+
+                        if (_macStyle)
+                        {
+                            // ---- macOS 模板：浅色毛玻璃底板（模糊抓屏 + 半透明白 + 顶部高光 + 细白边）
+                            int rad2 = Math.Min(IsVertical(_edge) ? 22 : 22, Math.Min(r.Width, r.Height) / 2);
+                            using (GraphicsPath p = Gfx.Round(r, rad2))
+                            {
+                                Bitmap gl2 = _glass;
+                                if (gl2 != null && gl2.Width > 2 && gl2.Height > 2)
+                                {
+                                    g.SetClip(p);
+                                    using (ImageAttributes ia = new ImageAttributes())
+                                    {
+                                        ColorMatrix cmx = new ColorMatrix();
+                                        cmx.Matrix33 = aPanel;
+                                        ia.SetColorMatrix(cmx, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+                                        g.DrawImage(gl2, new Rectangle(r.X, r.Y, r.Width, r.Height),
+                                                    0, 0, gl2.Width, gl2.Height, GraphicsUnit.Pixel, ia);
+                                    }
+                                    g.ResetClip();
+                                }
+
+                                // 奶白叠加：mac 的底板是“很实的磨砂白”。设置里的透明度滑块范围是 50~100，
+                                // 这里映射成 92%（最实）→ 52%（最透），拖起来每一档都看得出来
+                                int ap = _alphaPct;
+                                if (ap < 0) ap = 0;
+                                if (ap > 100) ap = 100;
+                                float op = 0.92f - (ap - 50) / 50f * 0.40f;
+                                if (op > 0.94f) op = 0.94f;
+                                if (op < 0.50f) op = 0.50f;
+                                int wat = (int)Math.Round(aPanel * 255.0 * op);
+                                if (wat < 0) wat = 0;
+                                if (wat > 255) wat = 255;
+                                using (SolidBrush b = new SolidBrush(Color.FromArgb(wat, 255, 254, 252)))
+                                    g.FillPath(b, p);
+
+                                int hi2 = (int)Math.Round(aPanel * 46);
+                                if (hi2 > 0)
+                                {
+                                    Bitmap gl = Gloss(Math.Max(1, r.Width), Math.Max(1, r.Height), hi2, IsVertical(_edge));
+                                    if (gl != null)
+                                    {
+                                        g.SetClip(p);
+                                        g.DrawImageUnscaled(gl, r.X, r.Y);
+                                        g.ResetClip();
+                                    }
+                                }
+
+                                int ba2 = (int)Math.Round(aPanel * 120);
+                                if (ba2 > 0)
+                                {
+                                    using (Pen pen = new Pen(Color.FromArgb(ba2, 255, 255, 255)))
+                                        g.DrawPath(pen, p);
+                                }
+                            }
+                        }
+                        else
                         using (GraphicsPath p = Gfx.Round(r, 13))
                         {
                             {
@@ -1264,10 +2093,14 @@ namespace MyDock
                                 if (_itemDrag && _pressItem != null && _items[i] == _pressItem) continue;
                                 bool big = ord[i] > 1.08f;
                                 if ((pass == 0) == big) continue;
-                                _items[i].Paint(g, _iconSize, aPanel, ks[i], sh[i], vert);
+                                _items[i].Paint(g, _iconSize, aPanel, ks[i], sh[i], vert, _macStyle);
                             }
                         }
                     }
+
+                    // 右侧时间 + 外设电量
+                    if (ClockVisible() && _clockRect.Width > 0)
+                        DrawClock(g, aPanel);
                 }
                 finally { g.Dispose(); }
 
@@ -1311,6 +2144,23 @@ namespace MyDock
         {
             base.OnShown(e);
             Log.Write("shown size=" + Size + " loc=" + Location + " free=" + _floating + " edge=" + _edge);
+            SyncAutoStartPath();
+            // MyDock.exe /settings —— 直接弹设置窗口（方便调试和单独调参数）
+            try
+            {
+                foreach (string a in Environment.GetCommandLineArgs())
+                {
+                    if (string.Equals(a, "/settings", StringComparison.OrdinalIgnoreCase))
+                    {
+                        System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+                        t.Interval = 200;
+                        t.Tick += delegate { t.Stop(); t.Dispose(); ShowSettings(); };
+                        t.Start();
+                        break;
+                    }
+                }
+            }
+            catch { }
         }
 
         // ------------------------------------------------------------ 菜单
@@ -1338,6 +2188,8 @@ namespace MyDock
                 SaveSettings();
                 Log.Write("lock=" + _locked);
             } });
+            list.Add(new DockMenu.Entry { Text = "隐藏系统任务栏：" + (_hideTaskbar ? "开" : "关"), Act = delegate { ToggleHideTaskbar(); } });
+            list.Add(new DockMenu.Entry { Text = "常驻显示：" + (_noHide ? "开" : "关"), Act = delegate { ToggleNoHide(); } });
             list.Add(new DockMenu.Entry { Text = "设置…", Act = delegate { ShowSettings(); } });
             list.Add(new DockMenu.Entry { Text = "退出", Act = delegate { Close(); } });
             return list;
@@ -1362,6 +2214,29 @@ namespace MyDock
             catch { }
         }
 
+        // 菜单里两条一键开关：隐藏系统任务栏 / 取消自动隐藏
+        private void ToggleHideTaskbar()
+        {
+            _hideTaskbar = !_hideTaskbar;
+            try
+            {
+                if (_hideTaskbar) TaskbarCtl.Hide();
+                else TaskbarCtl.Show();
+            }
+            catch { }
+            UpdateWorkArea();
+            SaveSettings();
+            ApplyLayout(null);
+            Log.Write("hidetaskbar=" + _hideTaskbar);
+        }
+
+        private void ToggleNoHide()
+        {
+            _noHide = !_noHide;
+            SaveSettings();
+            Log.Write("nohide=" + _noHide);
+        }
+
         // 白条长度上限 = 图标那一排的总长占面板长度的百分比：
         // 白条最宽也就和图标排一样长，图标越多/越大，上限越高，设置里的滑条跟着变。
         private static int MaxBarPct(int count, int icon, int gap)
@@ -1382,28 +2257,43 @@ namespace MyDock
             bool oldMenu = _menuOpen;
             _menuOpen = true;
             int oldSize = _iconSize, oldBg = _bgStyle, oldBar = _barPct, oldGap = _gap, oldAlpha = _alphaPct;
+            bool oldHide = _hideTaskbar, oldNoHide = _noHide;
             string oldDesk = _desktopDir;
             try
             {
                 using (SettingsForm f = new SettingsForm(_desktopDir, _itemsDir, _iconSize, _bgStyle, _barPct, _gap, CollectItemFiles(), IsAutoStart(),
-                        delegate(int count, int icon, int gap) { return MaxBarPct(count, icon, gap); }, _alphaPct))
+                        delegate(int count, int icon, int gap) { return MaxBarPct(count, icon, gap); }, _alphaPct, _hideTaskbar, _noHide))
                 {
                     f.Changed += delegate { QueuePreview(f); };
                     // 设置窗打开期间自己先不置顶，不然顶在最上面会把设置窗压住；关掉后恢复
                     TopMost = false;
                     DialogResult r;
                     try { r = f.ShowDialog(); }
-                    finally { TopMost = true; }
+                    finally
+                    {
+                        // 平时 Dock 不是常驻置顶：只有升起时才浮到最上层，收起要降回壁纸层
+                        if (_wantShow) RaiseForShow(); else LowerWhenHidden();
+                    }
                     if (_pvTimer != null) _pvTimer.Stop();
                     _pvOn = false;
                     if (r == DialogResult.OK)
                     {
                         _iconSize = f.IconSize;
                         _bgStyle = f.BgStyle;
+                        _macStyle = (_bgStyle == 3);
                         _barPct = f.BarPct;
                         _alphaPct = f.AlphaPct;
                         _gap = f.Gap;
                         _desktopDir = f.DesktopDir;
+                        _hideTaskbar = f.HideTaskbar;
+                        _noHide = f.NoHide;
+                        try
+                        {
+                            if (_hideTaskbar && !TaskbarCtl.Hidden) TaskbarCtl.Hide();
+                            else if (!_hideTaskbar && TaskbarCtl.Hidden) TaskbarCtl.Show();
+                        }
+                        catch { }
+                        UpdateWorkArea();
                         if (f.AutoStart != IsAutoStart()) SetAutoStart(f.AutoStart);
                         CommitItems(f.ItemPaths);
                         SaveSettings();
@@ -1414,10 +2304,20 @@ namespace MyDock
                     {
                         _iconSize = oldSize;
                         _bgStyle = oldBg;
+                        _macStyle = (_bgStyle == 3);
                         _barPct = oldBar;
                         _alphaPct = oldAlpha;
                         _gap = oldGap;
                         _desktopDir = oldDesk;
+                        _hideTaskbar = oldHide;
+                        _noHide = oldNoHide;
+                        try
+                        {
+                            if (_hideTaskbar && !TaskbarCtl.Hidden) TaskbarCtl.Hide();
+                            else if (!_hideTaskbar && TaskbarCtl.Hidden) TaskbarCtl.Show();
+                        }
+                        catch { }
+                        UpdateWorkArea();
                         ApplyLook();
                         Reload();
                     }
@@ -1484,6 +2384,7 @@ namespace MyDock
             }
             _iconSize = _pvSize;
             _bgStyle = _pvBg;
+            _macStyle = (_bgStyle == 3);
             _barPct = _pvBar;
             _alphaPct = _pvAlpha;
             _gap = _pvGap;
@@ -1683,7 +2584,8 @@ namespace MyDock
                     else if (k == "bgstyle")
                     {
                         int n;
-                        if (int.TryParse(v, out n)) { if (n > 2) n = 2; if (n < 0) n = 0; _bgStyle = n; }
+                        // 0=黑 1=白 2=跟随系统 3=macOS
+                        if (int.TryParse(v, out n)) { if (n > 3) n = 3; if (n < 0) n = 0; _bgStyle = n; }
                     }
                     else if (k == "bg")
                     {
@@ -1729,10 +2631,20 @@ namespace MyDock
                             _alphaPct = n;
                         }
                     }
+                    else if (k == "hidetaskbar") _hideTaskbar = (v == "1");
+                    else if (k == "nohide") _noHide = (v == "1");
+                    else if (k == "clock") _clockOn = (v == "1");
+                    else if (k == "style") _macStyle = string.Equals(v, "mac", StringComparison.OrdinalIgnoreCase) || v == "1";
+                    else if (k == "lpad") _lpadOn = (v == "1");
+                    else if (k == "fs") _fsLoose = (v == "1");
                 }
             }
             catch { }
             if (_edge == DockEdge.None) _edge = DockEdge.Right;
+
+            // macOS 现在是第四个背景主题（bgstyle=3）；老的 style=mac 键继续兼容
+            if (_bgStyle == 3) _macStyle = true;
+            if (_macStyle) { _bgStyle = 3; if (_alphaPct > 100) _alphaPct = 100; }
         }
 
         private void SaveSettings()
@@ -1750,6 +2662,12 @@ namespace MyDock
                     "bgstyle=" + _bgStyle + "\r\n" +
                     "bar=" + _barPct + "\r\n" +
                     "alpha=" + _alphaPct + "\r\n" +
+                    "hidetaskbar=" + (_hideTaskbar ? 1 : 0) + "\r\n" +
+                    "nohide=" + (_noHide ? 1 : 0) + "\r\n" +
+                    "clock=" + (_clockOn ? 1 : 0) + "\r\n" +
+                    "style=" + (_macStyle ? "mac" : "classic") + "\r\n" +
+                    "lpad=" + (_lpadOn ? 1 : 0) + "\r\n" +
+                    "fs=" + (_fsLoose ? 1 : 0) + "\r\n" +
                     "lock=" + (_locked ? 1 : 0) + "\r\n" +
                     "desktop=" + _desktopDir + "\r\n");
             }
@@ -1779,10 +2697,68 @@ namespace MyDock
             {
                 using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, true))
                 {
-                    if (k == null) return;
-                    if (on) k.SetValue(RunName, "\"" + Application.ExecutablePath + "\"");
-                    else k.DeleteValue(RunName, false);
+                    if (k == null) { Log.Write("autostart 失败：Run 键打不开（无写权限）"); return; }
+                    if (on)
+                    {
+                        string v = "\"" + Application.ExecutablePath + "\"";
+                        k.SetValue(RunName, v);
+                        Log.Write("autostart 已写入 " + v);
+                        EnsureStartupApproved();
+                    }
+                    else
+                    {
+                        k.DeleteValue(RunName, false);
+                        Log.Write("autostart 已删除");
+                    }
                 }
+            }
+            catch (Exception ex) { Log.Write("autostart 异常：" + ex.GetType().Name + " " + ex.Message); }
+        }
+
+        // Windows 会把"这个启动项是否被用户禁用"单独记在 StartupApproved\Run 里。
+        // 只要那里留了一条禁用记录，Run 键写得再对，开机也不会执行——这是"勾了却没启动"最隐蔽的原因。
+        private void EnsureStartupApproved()
+        {
+            try
+            {
+                const string saPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(saPath, true))
+                {
+                    if (k == null) return;                       // 没这个键＝系统默认启用
+                    object v = k.GetValue(RunName);
+                    if (v == null) return;                       // 没记录＝默认启用
+                    byte[] b = v as byte[];
+                    if (b == null || b.Length < 12) return;
+                    if (b[0] != 0x02 && b[0] != 0x03)            // 不是"已启用"
+                    {
+                        b[0] = 0x02; b[1] = 0x00; b[2] = 0x00; b[3] = 0x00;
+                        k.SetValue(RunName, b, RegistryValueKind.Binary);
+                        Log.Write("autostart 启动项曾被禁用，已重新置为启用");
+                    }
+                }
+            }
+            catch { }
+        }
+
+        // 每次启动对齐一次 Run 键：程序换了位置（复制到桌面/改名/更新覆盖到别的目录）时，
+        // 旧的 Run 值会指向不存在的文件，导致"勾了自启动却没起来"
+        private void SyncAutoStartPath()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, true))
+                {
+                    if (k == null) return;
+                    object v = k.GetValue(RunName);
+                    if (v == null) return;                       // 没开自启动，不去动它
+                    string want = "\"" + Application.ExecutablePath + "\"";
+                    if (v.ToString() != want)
+                    {
+                        k.SetValue(RunName, want);
+                        Log.Write("autostart 路径已修正 " + v + " -> " + want);
+                    }
+                }
+                EnsureStartupApproved();
             }
             catch { }
         }
@@ -1846,7 +2822,7 @@ namespace MyDock
                 if (!File.Exists(f) && !Directory.Exists(f)) continue;
                 Image img = IconLoader.Load(f, _iconSize);
                 if (img == null) Log.Write("icon null: " + Path.GetFileName(f));
-                DockItem item = new DockItem(f, img, _iconSize);
+                DockItem item = new DockItem(f, img, _iconSize, _macStyle);
                 _items.Add(item);
             }
         }
@@ -1913,9 +2889,13 @@ namespace MyDock
         {
             // 厚度方向从“贴边”往外排：边缘留 GAP_OUT → 白条 → GAP_OUT → 图标 → 放大余量
             int zoomRoom = (int)Math.Ceiling(_iconSize * (DockItem.HOVER_ZOOM * 1.08f) / 2f) + (int)PUSH_PX + 2;
-            int thick = GAP_OUT + HANDLE_T + GAP_OUT + CARD_PAD + _iconSize + zoomRoom;
+            // macOS 模板：图标下方要给倒影留出一条位置（按悬停放大后的尺寸算，免得放大时倒影被窗口裁掉）
+            int refl = _macStyle ? (int)Math.Round(_iconSize * (1f + DockItem.HOVER_ZOOM) * DockItem.REFLECT_H) + 4 : 0;
+            int padCard2 = _macStyle ? 14 : CARD_PAD;
+            int thick = GAP_OUT + HANDLE_T + GAP_OUT + padCard2 + refl + _iconSize + zoomRoom;
             int slots = _items.Count < 1 ? 1 : _items.Count;
             int content = slots * (_iconSize + _gap) - _gap;
+            if (ClockVisible()) content += _gap + ClockWidth();
             // 长度方向留出“悬停放大 + 回弹 + 邻居推开”的余量，否则最外侧那颗放大时会被窗口裁掉
             int slack = (int)Math.Ceiling(_iconSize * (DockItem.HOVER_ZOOM * 1.08f) / 2f) + (int)PUSH_PX + 6;
             int len = content + (PAD + slack) * 2;
@@ -1974,8 +2954,10 @@ namespace MyDock
 
             int total = vert ? h : w;
             int slots = _items.Count;
-            int content = slots * (_iconSize + _gap) - _gap;
-            if (content < 24) content = 24;
+            int iconContent = slots * (_iconSize + _gap) - _gap;
+            if (iconContent < 24) iconContent = 24;
+            int clockW = ClockVisible() ? ClockWidth() : 0;
+            int content = iconContent + (clockW > 0 ? _gap + clockW : 0);
 
             // 白条长度 = 面板长度的百分比；上限永远压在“最外那颗图标的边缘”上，不会伸出去
             int barLen = (int)Math.Round(total * _barPct / 100.0);
@@ -2000,8 +2982,10 @@ namespace MyDock
             }
 
             int start = (total - content) / 2;
-            // 图标排离边的距离：边 → GAP_OUT → 白条 → GAP_OUT → 底卡边 → CARD_PAD → 图标
-            int iconOff = GAP_OUT + HANDLE_T + GAP_OUT + CARD_PAD;
+            // 图标排离边的距离：边 → GAP_OUT → 白条 → GAP_OUT → 底卡边 → CARD_PAD →（macOS 倒影区）→ 图标
+            int reflH = _macStyle ? (int)Math.Round(_iconSize * (1f + DockItem.HOVER_ZOOM) * DockItem.REFLECT_H) + 4 : 0;
+            int padCard = _macStyle ? 14 : CARD_PAD;
+            int iconOff = GAP_OUT + HANDLE_T + GAP_OUT + padCard + reflH;
 
             for (int i = 0; i < slots; i++)
             {
@@ -2026,9 +3010,17 @@ namespace MyDock
                 it.R = r;
             }
 
+            // 右侧常驻时间/电量：占住图标排之后那一块，竖排栏不放
+            if (clockW > 0)
+            {
+                int cy = (_edge == DockEdge.Top) ? iconOff : h - iconOff - _iconSize;
+                _clockRect = new Rectangle(start + iconContent + _gap, cy, clockW, _iconSize);
+            }
+            else _clockRect = Rectangle.Empty;
+
             // 背景底卡：只包住图标那一排（两端各留 CARD_PAD），白条独立待在它外面，
             // 白条到底卡的缝隙 = 白条到屏幕边的缝隙（都是 GAP_OUT）
-            int bp = CARD_PAD;
+            int bp = padCard;
             if (vert)
             {
                 int x0 = (_edge == DockEdge.Right) ? w - iconOff - _iconSize : iconOff;
@@ -2037,7 +3029,9 @@ namespace MyDock
             else
             {
                 int y0 = (_edge == DockEdge.Top) ? iconOff : h - iconOff - _iconSize;
-                _bgRect = new Rectangle(start - bp, y0 - bp, content + bp * 2, _iconSize + bp * 2);
+                // 底卡只包到“静止时倒影可见的那一截”，不然下方会空出一条奶白（放大时倒影略微溢出底板，正是 mac 的样子）
+                int reflVisible = _macStyle ? (int)Math.Round(_iconSize * DockItem.REFLECT_H) : 0;
+                _bgRect = new Rectangle(start - bp, y0 - bp, content + bp * 2, _iconSize + reflVisible + bp * 2);
             }
             if (_bgRect.X < 0) _bgRect.X = 0;
             if (_bgRect.Y < 0) _bgRect.Y = 0;
@@ -2116,9 +3110,19 @@ namespace MyDock
         private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
         [DllImport("user32.dll")]
         private static extern int GetWindowThreadProcessId(IntPtr hWnd, out int lpdwProcessId);
+        [DllImport("shell32.dll")]
+        private static extern int SHQueryUserNotificationState(out int state);
 
         private bool IsFullscreenAppActive()
         {
+            // 系统自己认为「正在跑全屏应用 / 演示模式」时最准，游戏和全屏视频都吃这一条
+            try
+            {
+                int q;
+                if (SHQueryUserNotificationState(out q) == 0 && (q == 2 || q == 3 || q == 4))
+                    return true;
+            }
+            catch { }
             try
             {
                 IntPtr fg = GetForegroundWindow();
@@ -2142,10 +3146,36 @@ namespace MyDock
 
                 Screen sc = Screen.FromPoint(new Point(wr.X + wr.Width / 2, wr.Y + wr.Height / 2));
                 Rectangle b = sc.Bounds;
-                return Math.Abs(wr.Left - b.Left) <= 2 && Math.Abs(wr.Top - b.Top) <= 2 &&
-                       Math.Abs(wr.Right - b.Right) <= 2 && Math.Abs(wr.Bottom - b.Bottom) <= 2;
+                // 前提是整块屏幕都被它盖住
+                if (wr.Left > b.Left || wr.Top > b.Top || wr.Right < b.Right || wr.Bottom < b.Bottom)
+                    return false;
+                // Win11 最大化窗口会往四周各外扩 8px 边框：fs=1 的话「铺满就算」，fs=0 只认真全屏
+                int tol = _fsLoose ? 12 : 2;
+                return (b.Left - wr.Left) <= tol && (b.Top - wr.Top) <= tol &&
+                       (wr.Right - b.Right) <= tol && (wr.Bottom - b.Bottom) <= tol;
             }
             catch { return false; }
+        }
+
+        // 全屏时唯一的逃生口：Ctrl+Alt+D 把栏临时叫出来 8 秒（够点设置、关功能）
+        private void PollForceHotkey()
+        {
+            try
+            {
+                bool ck = (GetAsyncKeyState(0x11) & 0x8000) != 0;   // Ctrl
+                bool ak = (GetAsyncKeyState(0x12) & 0x8000) != 0;   // Alt
+                bool dk = (GetAsyncKeyState(0x44) & 0x8000) != 0;   // D
+                bool hit = ck && ak && dk;
+                if (hit && !_fkDown)
+                {
+                    _fkDown = true;
+                    _forceUntil = Environment.TickCount + 8000;
+                    _lastFsCheck = 0;       // 让下一轮立刻重算，马上把它请出来
+                    Log.Write("force show 8s");
+                }
+                else if (!hit) _fkDown = false;
+            }
+            catch { }
         }
 
         // ------------------------------------------------------------ 自动隐藏逻辑
@@ -2159,15 +3189,20 @@ namespace MyDock
                 if (el < 1) el = 1;
                 if (el > 60) el = 60;
 
-                // 全屏检测：全屏程序在前台时锁定，不呼出、不显示
+                // 全屏检测：前台窗口铺满整块屏幕（独占全屏 / 游戏 / 全屏视频 / 最大化）时，
+                // 整条栏连白条一起隐身，贴边也不冒头——它在那种场景下就是纯遮挡。
+                // Ctrl+Alt+D 是唯一逃生口：临时叫出来 8 秒，够进设置或者关掉这条功能。
+                PollForceHotkey();
                 if (Environment.TickCount - _lastFsCheck > 250)
                 {
                     _lastFsCheck = Environment.TickCount;
                     bool fs = IsFullscreenAppActive();
-                    if (fs != _fsLock)
+                    bool forced = Environment.TickCount < _forceUntil;
+                    _fsLock = fs;
+                    bool hide = fs && !forced && !_floating;
+                    if (hide == Visible)          // hide 为 true 时要 Visible=false，反之要 Visible=true
                     {
-                        _fsLock = fs;
-                        if (fs)
+                        if (hide)
                         {
                             _wantShow = false;
                             _wantBar = false;
@@ -2186,12 +3221,33 @@ namespace MyDock
                             _t = 0f;
                             _tb = 0f;
                             ApplyLayout(null);
-                            AssertTopMost();
+                            if (!_fsLock) AssertTopMost();
                         }
-                        Log.Write("fs lock=" + fs);
+                        Log.Write("fs lock=" + fs + " forced=" + forced);
                     }
                 }
-                if (_fsLock) return;
+                if (_fsLock && Environment.TickCount > _forceUntil) return;
+
+                // macOS 模板的毛玻璃底：收起状态下补拍一次背景（此时窗口全透明，截屏能拍到真实桌面）
+                if (_macStyle)
+                {
+                    if (_t < 0.18f &&
+                        (_glass == null ||
+                         _glassSize.Width != _bgRect.Width || _glassSize.Height != _bgRect.Height ||
+                         Environment.TickCount - _glassAt > 2000))
+                    {
+                        RefreshGlass();
+                    }
+                }
+
+                // ------------------------------------------------ 任务栏接管 / 启动台 / 时钟
+                PollTaskbar();
+                if (_lpadOn) PollWinKey();
+                if (_clockOn && Environment.TickCount - _clockAt > 1000)
+                {
+                    _clockAt = Environment.TickCount;
+                    RefreshClock();
+                }
 
                 // 目录指纹变化（设置里增删、外部往 items 里丢文件）就自动重载
                 if (!_dragging && !_itemDrag && !_menuOpen && !_dragOver &&
@@ -2211,6 +3267,19 @@ namespace MyDock
                     if (_t != 1f) { _t = 1f; }
                     if (_tb != 1f) { _tb = 1f; }
                     return;
+                }
+
+                // 工作区变了就重新贴边：任务栏一出现（或被藏起来），这条栏自动吸到新的边上
+                if (!_dragging && Environment.TickCount - _waCheckAt > 600)
+                {
+                    _waCheckAt = Environment.TickCount;
+                    Rectangle oldWa = _workArea;
+                    UpdateWorkArea();
+                    if (_workArea != oldWa)
+                    {
+                        ApplyLayout(null);
+                        Log.Write("workarea bottom=" + _workArea.Bottom + " x=" + _workArea.Left);
+                    }
                 }
 
                 Point p = Cursor.Position;
@@ -2233,6 +3302,13 @@ namespace MyDock
                 {
                     _wantShow = true;
                     _leaveMs = 0; _barLeaveMs = 0; _wantBar = true;
+                }
+                else if (_noHide)
+                {
+                    // 取消自动隐藏：常驻显示，不跟鼠标走
+                    _wantShow = true;
+                    _wantBar = true;
+                    _leaveMs = 0; _barLeaveMs = 0;
                 }
                 else
                 {
@@ -2275,7 +3351,9 @@ namespace MyDock
 
                 float target = _wantShow ? 1f : 0f;
                 float barTarget = _wantBar ? 1f : 0f;
-                if (_wantShow && !_wasWant) AssertTopMost();
+                if (_wantShow && !_wasWant) RaiseForShow();
+                else if (!_wantShow && _wasWant) _needLower = true;
+                if (_needLower && _t <= 0.02f) { _needLower = false; LowerWhenHidden(); }
                 _wasWant = _wantShow;
 
                 bool needApply = false;
@@ -2336,6 +3414,240 @@ namespace MyDock
             catch { }
         }
 
+        // ------------------------------------------------------------ 任务栏接管 / Win 键 / 时钟
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vk);
+
+        private const int VK_LWIN = 0x5B;
+
+        private void PollTaskbar()
+        {
+            if (!_hideTaskbar) return;
+            try
+            {
+                if (!_floating)
+                {
+                    Point cp = Cursor.Position;
+                    Rectangle scr = Screen.PrimaryScreen.Bounds;
+                    // 右下角这条 340x12 的窄带：滑进去就把任务栏临时叫回来（看托盘/输入法/第三方图标）
+                    Rectangle hot = new Rectangle(scr.Right - 340, scr.Bottom - 12, 340, 12);
+                    if (hot.Contains(cp))
+                    {
+                        if (TaskbarCtl.Hidden) TaskbarCtl.Show();
+                        TaskbarCtl.Grace(6000);
+                        _recallUntil = Environment.TickCount + 5000;
+                    }
+                    else if (!TaskbarCtl.Hidden && Environment.TickCount > _recallUntil)
+                    {
+                        TaskbarCtl.Hide();
+                    }
+                }
+                if (Environment.TickCount - _tbWatchAt > 2000)
+                {
+                    _tbWatchAt = Environment.TickCount;
+                    TaskbarCtl.EnsureHidden();     // explorer 重启过就重新藏一次
+                }
+            }
+            catch { }
+        }
+
+        // 单按 Win 键弹启动台；Win+任意键 一律放行给系统（组合键本身不依赖任务栏）
+        private void PollWinKey()
+        {
+            try
+            {
+                int now = Environment.TickCount;
+                bool down = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0;
+                if (down)
+                {
+                    if (!_winDown)
+                    {
+                        _winDown = true;
+                        _winCombo = false;
+                        _winDownAt = now;
+                    }
+                    else if (!_winCombo && (OtherKeyNow() || now - _winDownAt > 800))
+                    {
+                        _winCombo = true;
+                    }
+                }
+                else if (_winDown)
+                {
+                    _winDown = false;
+                    int held = now - _winDownAt;
+                    if (!_winCombo && held >= 40 && held <= 800)
+                    {
+                        if (_lpad == null) _lpad = new Launchpad();
+                        _lpad.Toggle();
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static readonly int[] ModVk = new int[]
+        {
+            0x01, 0x02, 0x04, 0x05, 0x06,          // 鼠标键
+            0x10, 0x11, 0x12,                      // Shift / Ctrl / Alt
+            0x5B, 0x5C,                            // LWin / RWin
+            0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5     // 左右 Shift / Ctrl / Alt
+        };
+
+        private static bool OtherKeyNow()
+        {
+            for (int vk = 8; vk < 256; vk++)
+            {
+                bool mod = false;
+                for (int i = 0; i < ModVk.Length; i++) if (ModVk[i] == vk) { mod = true; break; }
+                if (mod) continue;
+                if ((GetAsyncKeyState(vk) & 0x8000) != 0) return true;
+            }
+            return false;
+        }
+
+        // 时钟 + 键盘/鼠标电量区已下线（绘制代码保留，将来要复活把这里改回 _clockOn 判断即可）
+        private bool ClockVisible()
+        {
+            return false;
+        }
+
+        private int ClockWidth()
+        {
+            return Math.Max(88, _iconSize + 40);
+        }
+
+        private void RefreshClock()
+        {
+            _clockMain = DateTime.Now.ToString("H:mm");
+            try
+            {
+                if (_batteryLog == null) _batteryLog = FindBatteryLog();
+                if (string.IsNullOrEmpty(_batteryLog)) { _clockSub = ""; return; }
+                int kp, mp;
+                ReadBattery(_batteryLog, out kp, out mp);
+                StringBuilder sb = new StringBuilder();
+                if (kp >= 0) sb.Append("键 ").Append(kp).Append('%');
+                if (mp >= 0)
+                {
+                    if (sb.Length > 0) sb.Append("  ");
+                    sb.Append("鼠 ").Append(mp).Append('%');
+                }
+                _clockSub = sb.ToString();
+            }
+            catch { _clockSub = ""; }
+        }
+
+        // 读外设电量总控的日志尾部（只取最后 8KB，不整文件读）
+        private static void ReadBattery(string path, out int keyboard, out int mouse)
+        {
+            keyboard = -1; mouse = -1;
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    long len = fs.Length;
+                    int take = (int)Math.Min(8192L, len);
+                    fs.Seek(len - take, SeekOrigin.Begin);
+                    byte[] buf = new byte[take];
+                    fs.Read(buf, 0, take);
+                    string tail = Encoding.UTF8.GetString(buf);
+                    int i = tail.LastIndexOf("\"keyboard\"", StringComparison.Ordinal);
+                    if (i >= 0) keyboard = PctAfter(tail, i);
+                    int j = tail.LastIndexOf("\"mouse\"", StringComparison.Ordinal);
+                    if (j >= 0) mouse = PctAfter(tail, j);
+                }
+            }
+            catch { }
+        }
+
+        private static int PctAfter(string s, int from)
+        {
+            int i = s.IndexOf("\"pct\":", from, StringComparison.Ordinal);
+            if (i < 0) return -1;
+            i += 6;
+            while (i < s.Length && s[i] == ' ') i++;
+            int v = 0;
+            bool any = false;
+            while (i < s.Length && s[i] >= '0' && s[i] <= '9')
+            {
+                v = v * 10 + (s[i] - '0');
+                i++;
+                any = true;
+            }
+            return any ? v : -1;
+        }
+
+        private static string FindBatteryLog()
+        {
+            try
+            {
+                string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Doubao", "chats");
+                if (!Directory.Exists(root)) return "";
+                string best = "";
+                DateTime bt = DateTime.MinValue;
+                foreach (string d1 in Directory.GetDirectories(root))
+                {
+                    string[] d2s;
+                    try { d2s = Directory.GetDirectories(d1); }
+                    catch { continue; }
+                    foreach (string d2 in d2s)
+                    {
+                        string f = Path.Combine(d2, "periph_battery", "hub_data.log");
+                        if (!File.Exists(f)) continue;
+                        DateTime t = File.GetLastWriteTime(f);
+                        if (t > bt) { bt = t; best = f; }
+                    }
+                }
+                return best;
+            }
+            catch { return ""; }
+        }
+
+        // 8 方向 1px 深色描边 + 正文，保证浅色文字浮在任何背景上都读得清
+        private static void OutlineText(Graphics g, string s, Font f, Color c, Rectangle r, StringFormat sf)
+        {
+            if (string.IsNullOrEmpty(s)) return;
+            int a = (int)(c.A * 0.8f);
+            using (SolidBrush sh = new SolidBrush(Color.FromArgb(a, 0, 0, 0)))
+            {
+                for (int dx = -1; dx <= 1; dx++)
+                    for (int dy = -1; dy <= 1; dy++)
+                    {
+                        if (dx == 0 && dy == 0) continue;
+                        Rectangle rr = new Rectangle(r.X + dx, r.Y + dy, r.Width, r.Height);
+                        g.DrawString(s, f, sh, rr, sf);
+                    }
+            }
+            using (SolidBrush b = new SolidBrush(c))
+                g.DrawString(s, f, b, r, sf);
+        }
+
+        private void DrawClock(Graphics g, float a)
+        {
+            Rectangle r = _clockRect;
+            if (r.Width < 20 || r.Height < 20) return;
+            int al = (int)Math.Round(a * 255);
+            if (al <= 0) return;
+            StringFormat sf = new StringFormat();
+            sf.Alignment = StringAlignment.Center;
+            sf.LineAlignment = StringAlignment.Center;
+            sf.Trimming = StringTrimming.EllipsisCharacter;
+            sf.FormatFlags = StringFormatFlags.NoWrap;
+            try
+            {
+                Rectangle r1 = new Rectangle(r.X, r.Y - 2, r.Width, r.Height / 2);
+                Rectangle r2 = new Rectangle(r.X, r.Y + r.Height / 2 - 2, r.Width, r.Height / 2);
+                // 升起后会浮在任意窗口上，白字必须带深色描边，否则压在白底窗口上就看不见了
+                OutlineText(g, _clockMain, _fClock, Color.FromArgb(al, 240, 244, 248), r1, sf);
+                if (_clockSub.Length > 0)
+                {
+                    int sa = (int)(al * 0.7f);
+                    OutlineText(g, _clockSub, _fClockSub, Color.FromArgb(sa, 226, 232, 238), r2, sf);
+                }
+            }
+            finally { sf.Dispose(); }
+        }
+
         // 悬停：只记录“鼠标在沿栏方向走到哪个坐标”，放大程度完全由这个坐标连续推出
         // 注意入参必须是“窗口客户区坐标”，R 是客户区坐标
         private void UpdateHover(Point client)
@@ -2381,12 +3693,38 @@ namespace MyDock
 
         private NameChip _chip;
 
+        // ------------------------------------------------ 任务栏接管 / 启动台 / 右侧时钟
+        private bool _hideTaskbar;      // 隐藏系统任务栏，把屏幕底边整条让给 Dock
+        private bool _noHide;           // 取消自动隐藏：Dock 常驻显示，不再滑走
+        private bool _clockOn;          // 右侧常驻显示时间 + 外设电量
+        private bool _lpadOn;           // 单按 Win 键弹启动台
+        private Launchpad _lpad;
+        private bool _winDown, _winCombo;
+        private int _winDownAt;
+        private int _tbWatchAt;
+        private int _recallUntil;
+        private int _clockAt;
+        private Rectangle _clockRect;
+        private string _clockMain = "";
+        private string _clockSub = "";
+        private string _batteryLog;
+        private readonly Font _fClock = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold);
+        private readonly Font _fClockSub = new Font("Microsoft YaHei UI", 8.5f);
+
         private void ShowNameChip(string text, Rectangle iconClient)
         {
-            if (_chip == null) _chip = new NameChip();
+            if (_chip == null)
+            {
+                _chip = new NameChip();
+                // 让气泡成为 Dock 的从属窗口：z 序天生跟着 Dock，Dock 被普通窗口盖住时它也一起被盖住；
+                // Dock 一隐藏它也自动隐藏，不会再出现“隔着窗口还飘着名字”的情况。
+                try { _chip.Owner = this; }
+                catch { }
+            }
             _chip.SetText(text);
             Point sp = PointToScreen(new Point(iconClient.X, iconClient.Y));
-            Rectangle work = Screen.FromPoint(sp).WorkingArea;
+            // 隐藏系统任务栏后工作区会被撑满，这里直接用屏幕边界更稳（不再依赖工作区）
+            Rectangle work = Screen.FromPoint(sp).Bounds;
             int x = sp.X + iconClient.Width / 2 - _chip.Width / 2;
             int y = (_edge == DockEdge.Top)
                     ? sp.Y + iconClient.Height + 6 - 10
@@ -2459,7 +3797,12 @@ namespace MyDock
                 cx = Math.Max(vs.Left + 1, Math.Min(vs.Right - 1, cx));
                 cy = Math.Max(vs.Top + 1, Math.Min(vs.Bottom - 1, cy));
                 Screen sc = Screen.FromPoint(new Point(cx, cy));
-                _workArea = sc.WorkingArea;
+                Rectangle wa = sc.WorkingArea;
+                // 任务栏被藏起来、但 explorer 还没把工作区让出来时，直接按屏幕边界贴，
+                // 免得 Dock 悬在任务栏上沿那条空档里。任务栏一出现，工作区缩小，Dock 自动吸回它上沿。
+                if (TaskbarCtl.Hidden && (wa.Width < sc.Bounds.Width || wa.Height < sc.Bounds.Height))
+                    wa = sc.Bounds;
+                _workArea = wa;
             }
             catch
             {
@@ -2531,8 +3874,14 @@ namespace MyDock
 
             if (e.Button == MouseButtons.Right)
             {
-                // 右键：白条和底卡上任何位置都弹菜单，只有真正透明的区域才交给桌面
-                _rOnBar = _barRect.Contains(e.Location) || _bgRect.Contains(e.Location);
+                // 只有白条上的右键才是「打开设置菜单」；
+                // 图标区、底卡、空白一律原样穿透给下面的窗口，免得右键图标时凭空冒出一个菜单
+                if (_barRect.Contains(e.Location))
+                {
+                    _rOnBar = true;
+                    return;
+                }
+                _rOnBar = false;
                 return;
             }
             if (e.Button != MouseButtons.Left) return;
@@ -2558,6 +3907,7 @@ namespace MyDock
                 if (_barClickTick != 0 && now - _barClickTick < 420 && now >= _barClickTick)
                 {
                     _barClickTick = 0;
+                    _barPending = false;
                     _t = 1f; _tb = 1f;
                     Render();
                     OpenDesktop();
@@ -2567,17 +3917,32 @@ namespace MyDock
                 _barClickTick = now;
 
                 if (_locked) return;   // 锁定后白条不再响应拖动，位置固定
-                _dragging = true;
-                _t = 1f; _tb = 1f;
-                Render();
-                _dragOffset = new Point(Cursor.Position.X - Left, Cursor.Position.Y - Top);
-                Capture = true;
-                Log.Write("drag start edge=" + _edge + " free=" + _floating + " loc=" + Location);
+
+                // 延迟拖动：按下去先不动，等鼠标真的挪开几个像素才开始拖。
+                // 否则 lock=0 时手一抖，双击就变成「把整条栏拖走」了。
+                _barPending = true;
+                _barDownAt = Cursor.Position;
             }
         }
 
         private void OnBarMove(object sender, MouseEventArgs e)
         {
+            // 白条上的「按下还没拖动」阶段：超过 4px 才真的开始拖
+            if (_barPending && !_dragging)
+            {
+                Point p0 = Cursor.Position;
+                if (Math.Abs(p0.X - _barDownAt.X) > 4 || Math.Abs(p0.Y - _barDownAt.Y) > 4)
+                {
+                    _barPending = false;
+                    _dragging = true;
+                    _t = 1f; _tb = 1f;
+                    Render();
+                    _dragOffset = new Point(p0.X - Left, p0.Y - Top);
+                    Capture = true;
+                    Log.Write("drag start edge=" + _edge + " free=" + _floating + " loc=" + Location);
+                }
+                return;
+            }
             if (_dragging)
             {
                 Point p = Cursor.Position;
@@ -2598,6 +3963,8 @@ namespace MyDock
                 return;
             }
             if (e.Button != MouseButtons.Left) return;
+
+            _barPending = false;
 
             if (_dragging)
             {
@@ -2788,6 +4155,8 @@ namespace MyDock
             if (disposing)
             {
                 try { SystemEvents.DisplaySettingsChanged -= OnDisplayChanged; } catch { }
+                try { TaskbarCtl.Restore(); } catch { }        // 退出必须把系统任务栏放回来
+                try { if (_lpad != null) _lpad.Dispose(); } catch { }
                 _animRun = false;
                 if (_tick != null) _tick.Dispose();
                 if (_pvTimer != null) _pvTimer.Dispose();

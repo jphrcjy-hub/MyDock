@@ -645,6 +645,8 @@ namespace MyDock
         private readonly Card _cardLook;
         private readonly Card _cardItems;
         private readonly FlatCheck _ckAuto;
+        private readonly FlatCheck _ckHide;      // 隐藏系统任务栏
+        private readonly FlatCheck _ckNoHide;    // 取消自动隐藏（常驻显示）
         private readonly Panel _pathBox;
         private readonly TextBox _tbDesktop;
         private readonly ListBox _listItems;
@@ -659,11 +661,13 @@ namespace MyDock
 
         private static readonly int[] Sizes = new int[] { 32, 40, 48, 64 };
         private static readonly string[] SizeNames = new string[] { "小", "中", "大", "超大" };
-        private static readonly string[] BgNames = new string[] { "黑色", "白色", "跟随系统" };
+        private static readonly string[] BgNames = new string[] { "黑色", "白色", "跟随系统", "macOS" };
 
         public event EventHandler Changed;
 
         public bool AutoStart { get { return _ckAuto != null && _ckAuto.Checked; } }
+        public bool HideTaskbar { get { return _ckHide != null && _ckHide.Checked; } }
+        public bool NoHide { get { return _ckNoHide != null && _ckNoHide.Checked; } }
         public int Gap { get { return _slGap == null ? 6 : _slGap.Value; } }
         public int BarPct { get { return _slBar == null ? 50 : _slBar.Value; } }
         public int AlphaPct { get { return (_slAlpha == null || !_ckGlass.Checked) ? 0 : _slAlpha.Value; } }
@@ -684,7 +688,7 @@ namespace MyDock
             get
             {
                 int i = _cbBg == null ? 0 : _cbBg.SelectedIndex;
-                if (i < 0 || i > 2) i = 1;
+                if (i < 0 || i > 3) i = 1;
                 return i;
             }
         }
@@ -692,12 +696,12 @@ namespace MyDock
         public string DesktopDir { get { return _desktop; } }
         public List<string> ItemPaths { get { return _paths; } }
 
-        public SettingsForm(string desktopDir, string itemsDir, int iconSize, int bgMode, int barPct, int gap, List<string> itemPaths, bool autoStart, Func<int, int, int, int> maxBarPct, int alphaPct)
+        public SettingsForm(string desktopDir, string itemsDir, int iconSize, int bgMode, int barPct, int gap, List<string> itemPaths, bool autoStart, Func<int, int, int, int> maxBarPct, int alphaPct, bool hideTaskbar, bool noHide)
         {
             _desktop = desktopDir;
             _items = itemsDir;
             _maxBar = maxBarPct;
-            _bgMode = (bgMode < 0 || bgMode > 2) ? 1 : bgMode;
+            _bgMode = (bgMode < 0 || bgMode > 3) ? 1 : bgMode;
             SysDark.Enable();
 
             Text = "快捷栏设置";
@@ -706,7 +710,7 @@ namespace MyDock
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(760, 566);
+            ClientSize = new Size(760, 632);
             Font = new Font("Microsoft YaHei UI", 9f);
             // 不全程置顶：只在弹出时激活到最前，点到别的窗口就正常让位
             TopMost = false;
@@ -785,7 +789,7 @@ namespace MyDock
             _cbBg = new Select();
             _cbBg.Bounds = new Rectangle(444, 12, 196, 32);
             foreach (string s in BgNames) _cbBg.Items.Add(s);
-            _cbBg.SelectedIndex = (bgMode < 0 || bgMode > 2) ? 1 : bgMode;
+            _cbBg.SelectedIndex = (bgMode < 0 || bgMode > 3) ? 1 : bgMode;
             _cbBg.SelectedIndexChanged += delegate
             {
                 _bgMode = BgStyle;
@@ -1033,20 +1037,34 @@ namespace MyDock
             // ---------------------------------------------------------- 底部
             _ckAuto = new FlatCheck();
             _ckAuto.Text = "开机自动启动";
-            _ckAuto.Bounds = new Rectangle(24, 528, 220, 26);
+            _ckAuto.Bounds = new Rectangle(24, 520, 150, 26);
             _ckAuto.Checked = autoStart;
             Controls.Add(_ckAuto);
 
+            // 隐藏系统任务栏：把屏幕底边整条让给快捷栏，并把工作区撑满
+            _ckHide = new FlatCheck();
+            _ckHide.Text = "隐藏系统任务栏";
+            _ckHide.Bounds = new Rectangle(186, 520, 176, 26);
+            _ckHide.Checked = hideTaskbar;
+            Controls.Add(_ckHide);
+
+            // 取消自动隐藏：快捷栏常驻，不再跟着鼠标滑进滑出
+            _ckNoHide = new FlatCheck();
+            _ckNoHide.Text = "取消自动隐藏（常驻）";
+            _ckNoHide.Bounds = new Rectangle(374, 520, 236, 26);
+            _ckNoHide.Checked = noHide;
+            Controls.Add(_ckNoHide);
+
             FlatBtn cancel = new FlatBtn();
             cancel.Text = "取消";
-            cancel.Bounds = new Rectangle(540, 522, 96, 34);
+            cancel.Bounds = new Rectangle(540, 588, 96, 34);
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             Controls.Add(cancel);
 
             FlatBtn ok = new FlatBtn();
             ok.Text = "确定";
             ok.Accent = true;
-            ok.Bounds = new Rectangle(646, 522, 96, 34);
+            ok.Bounds = new Rectangle(646, 588, 96, 34);
             ok.Click += delegate { DialogResult = DialogResult.OK; Close(); };
             Controls.Add(ok);
 
@@ -1209,6 +1227,7 @@ namespace MyDock
         {
             if (_bgMode == 0) return false;
             if (_bgMode == 1) return true;
+            if (_bgMode == 3) return true;      // macOS 主题是浅色奶白，设置界面跟着走浅色
             return Theme.IsLight();
         }
 

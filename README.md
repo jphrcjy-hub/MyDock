@@ -2,6 +2,8 @@
 
 一个轻量的 Windows 桌面悬浮快捷栏：吸附在屏幕边缘，平时只留一条细条（白条），鼠标靠近自动展开、移开自动收起。纯 C# WinForms 自绘，**单文件 EXE，零第三方依赖**，不需要 Wallpaper Engine 之类的前置软件。
 
+当前版本 **v1.2.0**
+
 ![快捷栏](docs/dock.png)
 
 ![设置窗口](docs/settings.png)
@@ -16,10 +18,12 @@
 - **四边吸附**：左 / 右 / 上 / 下都能停靠，自动跟随工作区（避开任务栏）
 - **自动展开收起**：靠白条滑入展开，离开自动收回；不会挡住普通窗口操作
 - **鼠标悬停放大**：图标可放大到 1.28 倍，带弹簧缓动
-- **两套皮肤**：黑色（带抖动去渐变）/ 白色（玻璃高光），可跟随系统深浅色
+- **四套皮肤**：黑色（带抖动去渐变）/ 白色（玻璃高光）/ 跟随系统深浅色 / macOS（奶白伪毛玻璃 + 镜像倒影）
 - **可调**：图标大小 32–100 px、图标间距 0–24、白条长度、透明度 50–100%（或纯色）
 - **图标管理**：从桌面或任意文件夹批量添加 .lnk，列表里拖动排序、上移下移、删除
-- **菜单**：右键白条或底卡 → 桌面 / 锁定位置 / 设置… / 退出（菜单在鼠标点击处弹出）
+- **菜单**：右键白条或底卡 → 桌面 / 锁定位置 / 隐藏系统任务栏 / 常驻显示 / 设置… / 退出（菜单在鼠标点击处弹出）
+- **隐藏系统任务栏**：把屏幕底边整条让给快捷栏，工作区同步撑满；有独立的恢复脚本兜底
+- **全屏保护**：全屏程序（游戏、全屏视频）在前台时锁定，不会被误呼出，退出全屏自动恢复
 - **双击白条**：直接打开桌面图标文件夹（锁定位置时也能用）
 - **拖拽添加**：把 .lnk / 程序 / 文件夹拖到图标面板（或白条）上就加进来；文件夹显示成黄文件夹图标
 - **悬停显示名字**：鼠标停在图标上浮出名字小气泡，文件夹一眼能分清
@@ -54,16 +58,19 @@
 同目录 `dock.ini`，纯文本，可直接改：
 
 ```ini
-edge=Bottom      ; Left / Right / Top / Bottom
+edge=Bottom      ; Left / Right / Top / Bottom，或 free（自由悬浮）
 ratio=0.5        ; 白条在吸附边上的位置比例
 x=508            ; 自由悬浮时的坐标
 y=1252
 icon=64          ; 图标尺寸 px
 gap=17           ; 图标间距
-bgstyle=1        ; 0 黑色 / 1 白色 / 2 跟随系统
+bgstyle=1        ; 0 黑色 / 1 白色 / 2 跟随系统 / 3 macOS
 bar=39           ; 白条长度（占上限百分比）
-alpha=100        ; 透明度
+alpha=100        ; 透明度（100 = 纯色；配合「应用透明度」勾选）
 lock=0           ; 1 = 锁定位置
+hidetaskbar=0    ; 1 = 隐藏系统任务栏
+nohide=0         ; 1 = 常驻显示，不跟鼠标滑进滑出
+fs=1             ; 1 = 全屏程序在前台时锁定
 desktop=D:\桌面图标   ; 添加快捷方式时默认打开的目录
 ```
 
@@ -78,10 +85,12 @@ desktop=D:\桌面图标   ; 添加快捷方式时默认打开的目录
   /nologo /codepage:65001 /target:winexe /platform:anycpu /optimize+ ^
   /win32icon:MyDock.ico /out:MyDock.exe ^
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
-  src\DockApp.cs src\SettingsPane.cs src\DockMenu.cs
+  src\DockApp.cs src\SettingsPane.cs src\DockMenu.cs src\AssemblyInfo.cs
 ```
 
 中文源码必须带 `/codepage:65001`（源文件存为 UTF-8 无 BOM），否则编译出来的界面会乱码。
+
+版本号写在 `src\AssemblyInfo.cs` 的 `AssemblyVersion` 里，发版时 tag 必须与它前三段一致（`1.2.0` → `v1.2.0`）。
 
 ## 目录结构
 
@@ -94,6 +103,7 @@ src/
   DockApp.cs        主程序：分层窗口、吸附/动画、绘制、图标加载、配置
   SettingsPane.cs   设置窗口：自绘控件、主题、列表
   DockMenu.cs       自绘右键菜单
+  AssemblyInfo.cs   版本号与程序信息
 items/              你的图标快捷方式 + order.txt
 docs/               README 用的截图
 ```

@@ -52,6 +52,22 @@ namespace MyDock
             try { Log.Write("boot pid=" + Process.GetCurrentProcess().Id + " args=" + string.Join(" ", Environment.GetCommandLineArgs())); }
             catch { }
 
+            // 命令行模式：只跑更新逻辑，不创建快捷栏窗口（便于排查、也便于脚本化更新）
+            string[] argv = Environment.GetCommandLineArgs();
+            if (Upd.HasArg(argv, "/update-check")) { Environment.ExitCode = Upd.CliCheck(); return; }
+            if (Upd.HasArg(argv, "/update-apply"))
+            {
+                string url = null;
+                for (int i = 0; i < argv.Length; i++)
+                {
+                    if (!string.Equals(argv[i], "/update-apply", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (i + 1 < argv.Length && !argv[i + 1].StartsWith("/")) url = argv[i + 1];
+                    break;
+                }
+                Environment.ExitCode = Upd.CliApply(url);
+                return;
+            }
+
             bool created = false;
             Mutex mut = null;
             // Global\ 命名对象在受限令牌下可能创建失败（UnauthorizedAccessException），
@@ -1552,6 +1568,8 @@ namespace MyDock
         private string _itemsDir;
         private string _iniPath;
         private Rectangle _workArea;
+        private bool _autoUpdate = true;       // 启动时静默检查一次更新（默认开，只提示不下载）
+        private RelInfo _updInfo;              // 最近一次检查结果，供设置窗和菜单用
 
         // 图标拖动排序状态
         private DockItem _pressItem;
@@ -1605,6 +1623,24 @@ namespace MyDock
             if (_clockOn) { _batteryLog = FindBatteryLog(); RefreshClock(); }
             UpdateWorkArea();
             ApplyPosition();
+
+            // 启动后静默查一次更新：只写日志，发现新版时菜单里会出现入口，绝不阻塞启动
+            if (_autoUpdate)
+            {
+                Thread th = new Thread(delegate()
+                {
+                    try
+                    {
+                        RelInfo ri = Upd.Check(8000);
+                        _updInfo = ri;
+                        if (!ri.Ok) Log.Write("update check 失败：" + ri.Error);
+                        else Log.Write("update check local=" + Upd.Ver + " remote=" + ri.Ver + " newer=" + ri.Newer);
+                    }
+                    catch (Exception ex) { Log.Write("update check 异常：" + ex.Message); }
+                });
+                th.IsBackground = true;
+                th.Start();
+            }
 
             // 调试用：带 --settings 启动就直接打开设置窗口，方便截图验收
             if (Array.IndexOf(Environment.GetCommandLineArgs(), "--settings") > 0)
@@ -2181,6 +2217,8 @@ namespace MyDock
         {
             List<DockMenu.Entry> list = new List<DockMenu.Entry>();
             // 只留两条：设置 + 退出。刷新图标 / 打开文件夹 / 开机自启 / 立即收起 都不在菜单里了
+            if (_updInfo != null && _updInfo.Ok && _updInfo.Newer)
+                list.Add(new DockMenu.Entry { Text = "发现新版本 v" + _updInfo.Ver + " · 打开更新", Act = delegate { ShowSettings(); } });
             list.Add(new DockMenu.Entry { Text = "桌面", Act = delegate { OpenDesktopFolder(); } });
             list.Add(new DockMenu.Entry { Text = _locked ? "解锁位置" : "锁定位置", Act = delegate
             {
@@ -2258,11 +2296,12 @@ namespace MyDock
             _menuOpen = true;
             int oldSize = _iconSize, oldBg = _bgStyle, oldBar = _barPct, oldGap = _gap, oldAlpha = _alphaPct;
             bool oldHide = _hideTaskbar, oldNoHide = _noHide;
+            bool pending = false;
             string oldDesk = _desktopDir;
             try
             {
                 using (SettingsForm f = new SettingsForm(_desktopDir, _itemsDir, _iconSize, _bgStyle, _barPct, _gap, CollectItemFiles(), IsAutoStart(),
-                        delegate(int count, int icon, int gap) { return MaxBarPct(count, icon, gap); }, _alphaPct, _hideTaskbar, _noHide))
+                        delegate(int count, int icon, int gap) { return MaxBarPct(count, icon, gap); }, _alphaPct, _hideTaskbar, _noHide, _autoUpdate, _updInfo))
                 {
                     f.Changed += delegate { QueuePreview(f); };
                     // 设置窗打开期间自己先不置顶，不然顶在最上面会把设置窗压住；关掉后恢复
@@ -2287,6 +2326,8 @@ namespace MyDock
                         _desktopDir = f.DesktopDir;
                         _hideTaskbar = f.HideTaskbar;
                         _noHide = f.NoHide;
+                        _autoUpdate = f.AutoUpdate;
+                        pending = f.UpdatePending;
                         try
                         {
                             if (_hideTaskbar && !TaskbarCtl.Hidden) TaskbarCtl.Hide();
@@ -2337,6 +2378,13 @@ namespace MyDock
                 _wantShow = true;
                 _leaveMs = 0; _barLeaveMs = 0; _wantBar = true;
                 ApplyPosition();
+                // 新版本已下载好并交给替换脚本：正常退出（Dispose 里会把系统任务栏放回来），
+                // 由脚本等本进程结束后改名替换并重新拉起
+                if (pending)
+                {
+                    Log.Write("update: 退出进程，交给替换脚本");
+                    Close();
+                }
             }
         }
 
@@ -2538,7 +2586,16 @@ namespace MyDock
         {
             try
             {
-                if (!File.Exists(_iniPath)) return;
+                if (!File.Exists(_iniPath))
+                {
+                    // 首次启动（没有 dock.ini）：停靠屏幕底边居中 + 常驻显示。
+                    // 这是没有托盘图标的纯前台程序，默认自动隐藏会让刚下载的人以为"根本没启动"。
+                    _edge = DockEdge.Bottom;
+                    _ratio = 0.5;
+                    _noHide = true;
+                    Log.Write("config 缺失：使用首次启动默认（底部居中 + 常驻显示）");
+                    return;
+                }
                 foreach (string line in File.ReadAllLines(_iniPath))
                 {
                     string s = line.Trim();
@@ -2633,6 +2690,7 @@ namespace MyDock
                     }
                     else if (k == "hidetaskbar") _hideTaskbar = (v == "1");
                     else if (k == "nohide") _noHide = (v == "1");
+                    else if (k == "update") _autoUpdate = (v == "1");
                     else if (k == "clock") _clockOn = (v == "1");
                     else if (k == "style") _macStyle = string.Equals(v, "mac", StringComparison.OrdinalIgnoreCase) || v == "1";
                     else if (k == "lpad") _lpadOn = (v == "1");
@@ -2640,7 +2698,7 @@ namespace MyDock
                 }
             }
             catch { }
-            if (_edge == DockEdge.None) _edge = DockEdge.Right;
+            if (_edge == DockEdge.None) _edge = DockEdge.Bottom;
 
             // macOS 现在是第四个背景主题（bgstyle=3）；老的 style=mac 键继续兼容
             if (_bgStyle == 3) _macStyle = true;
@@ -2664,6 +2722,7 @@ namespace MyDock
                     "alpha=" + _alphaPct + "\r\n" +
                     "hidetaskbar=" + (_hideTaskbar ? 1 : 0) + "\r\n" +
                     "nohide=" + (_noHide ? 1 : 0) + "\r\n" +
+                    "update=" + (_autoUpdate ? 1 : 0) + "\r\n" +
                     "clock=" + (_clockOn ? 1 : 0) + "\r\n" +
                     "style=" + (_macStyle ? "mac" : "classic") + "\r\n" +
                     "lpad=" + (_lpadOn ? 1 : 0) + "\r\n" +

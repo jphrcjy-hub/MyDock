@@ -644,6 +644,15 @@ namespace MyDock
         private readonly FlatCheck _ckGlass;
         private readonly Card _cardLook;
         private readonly Card _cardItems;
+        private readonly Card _cardUpd;
+        private readonly FlatBtn _btnCheck;
+        private readonly FlatBtn _btnApply;
+        private readonly Label _lblVer;
+        private readonly Label _lblUpd;
+        private readonly FlatCheck _ckUpd;
+        private bool _busy;
+        private RelInfo _rel;          // 最近一次检查到的版本
+        public bool UpdatePending;     // 已下载并交给替换脚本，外层据此退出进程
         private readonly FlatCheck _ckAuto;
         private readonly FlatCheck _ckHide;      // 隐藏系统任务栏
         private readonly FlatCheck _ckNoHide;    // 取消自动隐藏（常驻显示）
@@ -668,6 +677,7 @@ namespace MyDock
         public bool AutoStart { get { return _ckAuto != null && _ckAuto.Checked; } }
         public bool HideTaskbar { get { return _ckHide != null && _ckHide.Checked; } }
         public bool NoHide { get { return _ckNoHide != null && _ckNoHide.Checked; } }
+        public bool AutoUpdate { get { return _ckUpd != null && _ckUpd.Checked; } }
         public int Gap { get { return _slGap == null ? 6 : _slGap.Value; } }
         public int BarPct { get { return _slBar == null ? 50 : _slBar.Value; } }
         public int AlphaPct { get { return (_slAlpha == null || !_ckGlass.Checked) ? 0 : _slAlpha.Value; } }
@@ -696,7 +706,7 @@ namespace MyDock
         public string DesktopDir { get { return _desktop; } }
         public List<string> ItemPaths { get { return _paths; } }
 
-        public SettingsForm(string desktopDir, string itemsDir, int iconSize, int bgMode, int barPct, int gap, List<string> itemPaths, bool autoStart, Func<int, int, int, int> maxBarPct, int alphaPct, bool hideTaskbar, bool noHide)
+        public SettingsForm(string desktopDir, string itemsDir, int iconSize, int bgMode, int barPct, int gap, List<string> itemPaths, bool autoStart, Func<int, int, int, int> maxBarPct, int alphaPct, bool hideTaskbar, bool noHide, bool autoUpdate, RelInfo known)
         {
             _desktop = desktopDir;
             _items = itemsDir;
@@ -710,7 +720,7 @@ namespace MyDock
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(760, 632);
+            ClientSize = new Size(760, 736);
             Font = new Font("Microsoft YaHei UI", 9f);
             // 不全程置顶：只在弹出时激活到最前，点到别的窗口就正常让位
             TopMost = false;
@@ -1034,37 +1044,89 @@ namespace MyDock
             down.Click += delegate { MoveSelected(1); };
             _cardItems.Controls.Add(down);
 
+            // ---------------------------------------------------------- 卡片三：版本与更新
+            _cardUpd = new Card();
+            _cardUpd.Bounds = new Rectangle(20, 514, 720, 104);
+            Controls.Add(_cardUpd);
+
+            _cardUpd.Controls.Add(MakeLabel("当前版本", 24, 16, 64));
+
+            _lblVer = new Label();
+            _lblVer.AutoSize = false;
+            _lblVer.Bounds = new Rectangle(92, 16, 104, 22);
+            _lblVer.TextAlign = ContentAlignment.MiddleLeft;
+            _lblVer.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            _lblVer.Text = "v" + Upd.Ver;
+            _cardUpd.Controls.Add(_lblVer);
+
+            _lblUpd = new Label();
+            _lblUpd.AutoSize = false;
+            _lblUpd.Bounds = new Rectangle(206, 16, 372, 22);
+            _lblUpd.TextAlign = ContentAlignment.MiddleLeft;
+            _lblUpd.Text = "尚未检查更新（来源 GitHub Releases）";
+            _lblUpd.Tag = "muted";
+            _cardUpd.Controls.Add(_lblUpd);
+
+            _btnCheck = new FlatBtn();
+            _btnCheck.Text = "检查更新";
+            _btnCheck.Bounds = new Rectangle(596, 12, 100, 32);
+            _btnCheck.Click += delegate { BeginCheck(); };
+            _cardUpd.Controls.Add(_btnCheck);
+
+            _ckUpd = new FlatCheck();
+            _ckUpd.Text = "启动时自动检查更新（只提示，不自动下载）";
+            _ckUpd.Bounds = new Rectangle(24, 56, 380, 26);
+            _ckUpd.Checked = autoUpdate;
+            _cardUpd.Controls.Add(_ckUpd);
+
+            _btnApply = new FlatBtn();
+            _btnApply.Text = "立即更新";
+            _btnApply.Accent = true;
+            _btnApply.Bounds = new Rectangle(596, 52, 100, 32);
+            _btnApply.Visible = false;
+            _btnApply.Click += delegate { BeginApply(); };
+            _cardUpd.Controls.Add(_btnApply);
+
+            // 打开设置时如果启动检查已经发现新版，直接把结果摆出来，不用再点一次
+            if (known != null)
+            {
+                _rel = known;
+                if (!known.Ok && known.Error.Length > 0) _lblUpd.Text = "上次检查失败：" + known.Error;
+                else if (known.Newer && known.Ver.Length > 0) ShowNewer(known);
+                else if (known.Ok) _lblUpd.Text = "已是最新版本（v" + Upd.Ver + "）";
+            }
+
             // ---------------------------------------------------------- 底部
             _ckAuto = new FlatCheck();
             _ckAuto.Text = "开机自动启动";
-            _ckAuto.Bounds = new Rectangle(24, 520, 150, 26);
+            _ckAuto.Bounds = new Rectangle(24, 630, 150, 26);
             _ckAuto.Checked = autoStart;
             Controls.Add(_ckAuto);
 
             // 隐藏系统任务栏：把屏幕底边整条让给快捷栏，并把工作区撑满
             _ckHide = new FlatCheck();
             _ckHide.Text = "隐藏系统任务栏";
-            _ckHide.Bounds = new Rectangle(186, 520, 176, 26);
+            _ckHide.Bounds = new Rectangle(186, 630, 176, 26);
             _ckHide.Checked = hideTaskbar;
             Controls.Add(_ckHide);
 
             // 取消自动隐藏：快捷栏常驻，不再跟着鼠标滑进滑出
             _ckNoHide = new FlatCheck();
             _ckNoHide.Text = "取消自动隐藏（常驻）";
-            _ckNoHide.Bounds = new Rectangle(374, 520, 236, 26);
+            _ckNoHide.Bounds = new Rectangle(374, 630, 236, 26);
             _ckNoHide.Checked = noHide;
             Controls.Add(_ckNoHide);
 
             FlatBtn cancel = new FlatBtn();
             cancel.Text = "取消";
-            cancel.Bounds = new Rectangle(540, 588, 96, 34);
+            cancel.Bounds = new Rectangle(540, 690, 96, 34);
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             Controls.Add(cancel);
 
             FlatBtn ok = new FlatBtn();
             ok.Text = "确定";
             ok.Accent = true;
-            ok.Bounds = new Rectangle(646, 588, 96, 34);
+            ok.Bounds = new Rectangle(646, 690, 96, 34);
             ok.Click += delegate { DialogResult = DialogResult.OK; Close(); };
             Controls.Add(ok);
 
@@ -1249,8 +1311,9 @@ namespace MyDock
             }
 
             // 卡片里的控件
-            foreach (Control c in new Control[] { _cardLook, _cardItems })
+            foreach (Control c in new Control[] { _cardLook, _cardItems, _cardUpd })
             {
+                if (c == null) continue;
                 foreach (Control cc in c.Controls)
                 {
                     if (cc is Label) cc.ForeColor = (cc.Tag is string && (string)cc.Tag == "muted") ? Pal2.Muted : Pal2.Label;
@@ -1269,7 +1332,122 @@ namespace MyDock
             }
             _cardLook.Invalidate(true);
             _cardItems.Invalidate(true);
+            if (_cardUpd != null) _cardUpd.Invalidate(true);
             Invalidate(true);
+        }
+
+        // ---------------------------------------------------------- 检查更新
+        private void State(string s)
+        {
+            try { if (!IsDisposed && _lblUpd != null) _lblUpd.Text = s; }
+            catch { }
+        }
+
+        private void ShowNewer(RelInfo ri)
+        {
+            State("发现新版本 v" + ri.Ver + "（当前 v" + Upd.Ver + "）");
+            if (_btnApply != null)
+            {
+                _btnApply.Text = "更新到 v" + ri.Ver;
+                _btnApply.Visible = true;
+                _btnApply.Invalidate();
+            }
+        }
+
+        private void BeginCheck()
+        {
+            if (_busy) return;
+            _busy = true;
+            _btnCheck.Text = "检查中…";
+            _btnCheck.Invalidate();
+            State("正在检查更新…");
+            if (_btnApply != null) _btnApply.Visible = false;
+            System.Threading.Thread t = new System.Threading.Thread(delegate()
+            {
+                RelInfo ri = Upd.Check(10000);
+                try { BeginInvoke((MethodInvoker)delegate { OnChecked(ri); }); }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void OnChecked(RelInfo ri)
+        {
+            _busy = false;
+            _btnCheck.Text = "检查更新";
+            _btnCheck.Invalidate();
+            _rel = ri;
+            if (!ri.Ok) { State("检查失败：" + ri.Error); Log.Write("update check 失败：" + ri.Error); return; }
+            Log.Write("update check local=" + Upd.Ver + " remote=" + ri.Ver + " newer=" + ri.Newer);
+            if (ri.Newer) ShowNewer(ri);
+            else State("已是最新版本（v" + Upd.Ver + "）");
+        }
+
+        private void BeginApply()
+        {
+            if (_busy || _rel == null || !_rel.Newer) return;
+            string q = "将下载 v" + _rel.Ver + "（" + Math.Max(1, _rel.Size / 1024) + " KB）并重启快捷栏，确定现在更新吗？";
+            if (MessageBox.Show(this, q, "检查更新", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+
+            _busy = true;
+            _btnCheck.Enabled = false;
+            _btnCheck.Invalidate();
+            _btnApply.Enabled = false;
+            _btnApply.Text = "更新中…";
+            _btnApply.Invalidate();
+
+            string exe = Application.ExecutablePath;
+            string newPath = exe + ".new";
+            RelInfo rel = _rel;
+            System.Threading.Thread t = new System.Threading.Thread(delegate()
+            {
+                string url = string.IsNullOrEmpty(rel.Url) ? rel.UrlApi : rel.Url;
+                string err = Upd.Download(url, newPath, delegate(int p) { Post("正在下载 v" + rel.Ver + " … " + p + "%"); }, 20000);
+                if (err != null) { PostFail("下载失败：" + err); return; }
+
+                if (string.IsNullOrEmpty(rel.Sha256)) { PostFail("发布页没有 SHA256，出于安全已取消更新"); return; }
+                string got = Upd.Sha(newPath);
+                if (!string.Equals(got, rel.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    try { File.Delete(newPath); } catch { }
+                    PostFail("校验失败：下载到的文件与发布页 SHA256 不一致");
+                    return;
+                }
+                Post("校验通过，正在替换文件…");
+                string aerr = Upd.Apply(exe, newPath);
+                if (aerr != null) { PostFail("替换失败：" + aerr); return; }
+                Post("更新就绪，快捷栏即将重启");
+                try { BeginInvoke((MethodInvoker)delegate { UpdatePending = true; DialogResult = DialogResult.OK; Close(); }); }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void Post(string s)
+        {
+            try { BeginInvoke((MethodInvoker)delegate { State(s); }); }
+            catch { }
+        }
+
+        private void PostFail(string s)
+        {
+            Log.Write("update 失败：" + s);
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    _busy = false;
+                    _btnCheck.Enabled = true;
+                    _btnCheck.Invalidate();
+                    _btnApply.Enabled = true;
+                    _btnApply.Text = "重试更新";
+                    _btnApply.Invalidate();
+                    State(s);
+                });
+            }
+            catch { }
         }
 
         // ---------------------------------------------------------- 列表

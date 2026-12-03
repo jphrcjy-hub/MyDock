@@ -1086,6 +1086,10 @@ namespace MyDock
         {
             try
             {
+                // 已经在藏着的状态下再「藏」一次：只补一刀，别走 RepairLeftover ——
+                // 那条路会把 AppBar 状态先还原、把任务栏弹出来闪一下，再抓句柄重藏。
+                if (_hidden) { EnsureHidden(); return true; }
+
                 RepairLeftover();            // 先清上次遗留，别把 auto-hide 误记成「原值」
                 if (!Capture()) return false;
 
@@ -1142,6 +1146,7 @@ namespace MyDock
             try
             {
                 if (!_hidden && !_appSaved) return;
+                if (_bar.Count == 0) Capture();          // 句柄丢了（explorer 重启过）就重新抓一遍
                 for (int i = 0; i < _bar.Count && i < _rect.Count; i++)
                 {
                     if (!IsWindow(_bar[i])) continue;
@@ -1155,6 +1160,12 @@ namespace MyDock
                     SetState(_appState);
                     _appSaved = false;
                     DeleteState();
+                }
+                else
+                {
+                    // 没记到原值（GetState 曾失败）：只把「自动隐藏」这一位摘掉，其余状态不动
+                    uint cur = GetState();
+                    if (cur != uint.MaxValue && (cur & ABS_AUTOHIDE) != 0) SetState(cur & ~ABS_AUTOHIDE);
                 }
                 _hidden = false;
                 _graceUntil = 0;
@@ -2262,7 +2273,7 @@ namespace MyDock
             try
             {
                 if (_hideTaskbar) TaskbarCtl.Hide();
-                else TaskbarCtl.Show();
+                else TaskbarCtl.Restore();      // 取消隐藏必须走 Restore（还原 AppBar 状态），Show 只是临时召回
             }
             catch { }
             UpdateWorkArea();
@@ -2339,7 +2350,7 @@ namespace MyDock
                         try
                         {
                             if (_hideTaskbar && !TaskbarCtl.Hidden) TaskbarCtl.Hide();
-                            else if (!_hideTaskbar && TaskbarCtl.Hidden) TaskbarCtl.Show();
+                            else if (!_hideTaskbar && TaskbarCtl.Hidden) TaskbarCtl.Restore();
                         }
                         catch { }
                         UpdateWorkArea();
@@ -2365,7 +2376,7 @@ namespace MyDock
                         try
                         {
                             if (_hideTaskbar && !TaskbarCtl.Hidden) TaskbarCtl.Hide();
-                            else if (!_hideTaskbar && TaskbarCtl.Hidden) TaskbarCtl.Show();
+                            else if (!_hideTaskbar && TaskbarCtl.Hidden) TaskbarCtl.Restore();
                         }
                         catch { }
                         UpdateWorkArea();
@@ -2839,10 +2850,20 @@ namespace MyDock
                     object v = k.GetValue(RunName);
                     if (v == null) return;                       // 没开自启动，不去动它
                     string want = "\"" + Application.ExecutablePath + "\"";
-                    if (v.ToString() != want)
+                    string old = v.ToString().Trim().Trim('"');
+                    if (v.ToString() != want && !string.Equals(old, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase))
                     {
-                        k.SetValue(RunName, want);
-                        Log.Write("autostart 路径已修正 " + v + " -> " + want);
+                        // 只有旧目标已经不在了才改（真换了位置/删了文件）。旧文件还在＝那是用户的
+                        // 正式副本在跑，这个新副本（比如刚下载到下载目录的）不许把自启动抢过去。
+                        if (System.IO.File.Exists(old))
+                        {
+                            Log.Write("autostart 指向另一个副本，未改动 " + old);
+                        }
+                        else
+                        {
+                            k.SetValue(RunName, want);
+                            Log.Write("autostart 路径已修正 " + v + " -> " + want);
+                        }
                     }
                 }
                 EnsureStartupApproved();

@@ -2,7 +2,7 @@
 
 一个轻量的 Windows 桌面悬浮快捷栏：吸附在屏幕边缘，平时只留一条细条（白条），鼠标靠近自动展开、移开自动收起。纯 C# WinForms 自绘，**单文件 EXE，零第三方依赖**，不需要 Wallpaper Engine 之类的前置软件。
 
-当前版本 **v1.3.1**
+当前版本 **v1.3.2**
 
 ![快捷栏](docs/dock.png)
 
@@ -96,7 +96,7 @@ desktop=D:\桌面图标   ; 添加快捷方式时默认打开的目录
 
 设置窗口底部有「当前版本 / 检查更新」：查到新版会出现「更新到 vX.X.X」，点击后确认 → 下载 → 校验 SHA256 → 替换 → 重启。
 
-- 版本比对依据是 Release tag（`v1.3.1` ↔ 程序内 `AssemblyVersion` 1.3.1），发版时两者必须一致。
+- 版本比对依据是 Release tag（`v1.3.2` ↔ 程序内 `AssemblyVersion` 1.3.2），发版时两者必须一致。
 - 下载走 HTTPS，核对发布说明里的 `SHA256`；对不上直接丢弃。
 - 替换必须由外部脚本完成：Windows 不允许改写正在运行的 exe，但允许改名。程序正常退出（顺带把系统任务栏放回原位）后，脚本把旧文件改名 `.old`、新文件顶上、再启动；失败会回滚。过程记录在同目录 `MyDock.exe.update.log`。
 - 命令行：`MyDock.exe /update-check`（结果写 `update_check.txt`）、`MyDock.exe /update-apply`。

@@ -141,6 +141,52 @@ namespace MyDock
             p.CloseFigure();
             return p;
         }
+
+        // 反锐化掩模：把「原图 - 原图的高斯模糊」按 amount 加回去。
+        // 大图缩到小尺寸时双三次会把笔画边缘抹淡，缩得越多越该补一点锐度
+        // （EPIC 那种白细字、Edge 那种渐变都是这么救回来的）。
+        public static void Sharpen(Bitmap b, float amount)
+        {
+            if (b == null || amount <= 0.01f) return;
+            int w = b.Width, h = b.Height;
+            System.Drawing.Imaging.BitmapData bd = b.LockBits(new Rectangle(0, 0, w, h),
+                System.Drawing.Imaging.ImageLockMode.ReadWrite,
+                System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            int stride = bd.Stride;
+            byte[] buf = new byte[stride * h];
+            System.Runtime.InteropServices.Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+
+            // 3×3 高斯近似核，只算内部像素
+            float[] k = { 1f, 2f, 1f, 2f, 4f, 2f, 1f, 2f, 1f };
+            const float ks = 16f;
+
+            for (int y = 1; y < h - 1; y++)
+            {
+                int row = y * stride;
+                for (int x = 1; x < w - 1; x++)
+                {
+                    int i = row + x * 4;
+                    if (buf[i + 3] < 6) continue;      // 全透明像素没必要锐化
+                    int ki = 0;
+                    for (int ch = 0; ch < 3; ch++)
+                    {
+                        float blur = 0f;
+                        ki = 0;
+                        for (int dy = -1; dy <= 1; dy++)
+                        {
+                            int r2 = (y + dy) * stride;
+                            for (int dx = -1; dx <= 1; dx++)
+                                blur += buf[r2 + (x + dx) * 4 + ch] * k[ki++];
+                        }
+                        blur /= ks;
+                        float v = buf[i + ch] + amount * (buf[i + ch] - blur);
+                        buf[i + ch] = (byte)(v < 0f ? 0 : (v > 255f ? 255 : v));
+                    }
+                }
+            }
+            System.Runtime.InteropServices.Marshal.Copy(buf, 0, bd.Scan0, buf.Length);
+            b.UnlockBits(bd);
+        }
     }
 
     // ---------------------------------------------------------------- 配色
@@ -449,6 +495,20 @@ namespace MyDock
         public float HTarget;        // 放大动画目标
         public float HFrom;          // 本段动画起点
         public int HStart;           // 本段动画起始时刻（ms）
+
+        // 换位动画：别的图标让出位置时，不是“瞬移”到新槽位，而是从旧位置滑过去。
+        // SX/SY 是还差多少没走完的位移（px），画的时候直接叠在 R 上；_mvX0/_mvY0 是本段起点。
+        public float SX, SY;
+        private float _mvX0, _mvY0;
+        private int _mvStart;
+        private const int MOVE_MS = 170;
+
+        // 松手落位：图标从浮影换回面板里那颗，带一点“收进去”的缩放，避免硬切
+        private float _popK = 1f;
+        private float _popFrom = 1f;
+        private int _popStart;
+        private const int POP_MS = 200;
+
         private readonly Bitmap _disc;
         private Bitmap _refl;        // macOS 模板：图标（含浅色外壳）的倒影，已垂直翻转 + 压扁 + alpha 渐变
 
@@ -470,9 +530,9 @@ namespace MyDock
             }
             else
             {
-                // 圆盘按“悬停放大后的最大尺寸”烘焙（含回弹的 5% 余量）：放大时接近 1:1 贴图，不发虚
-                int bake = (int)Math.Ceiling(size * (1f + HOVER_ZOOM * 1.08f));
-                if (bake < size) bake = size;
+                // 圆盘按「悬停放大后的最大尺寸 × 1.5」烘焙：常显是降采样，比升采样实；
+                // 悬停放大到 1.28 倍也还接近 1:1，不会一放大就发虚
+                int bake = BakeSize(size);
                 _disc = mac ? MakeMacTile(img, bake) : MakeDisc(img, TintOf(img), bake);
             }
             if (mac && _disc != null) _refl = MakeReflection(_disc);
@@ -625,112 +685,103 @@ namespace MyDock
             return avg;
         }
 
-        // 烘一张真正带 alpha 的圆盘：4×4 超采样同时求“颜色”和“覆盖度”，
-        // 得到正确的半透明边缘。窗口是分层窗口，DWM 直接和桌面合成，
-        // 所以既没有透明键混出来的黑边，也没有二值化产生的锯齿。
+        // 烘一张真正带 alpha 的圆盘。
+        // 以前是「先把图放大 4 倍、再把整张图缩回来」求抗锯齿边缘，这一放一缩等于给图标过了一遍模糊滤镜：
+        // 扁平色的图标看不出来，EPIC 那种带细字的、Edge 那种细腻渐变的就直接糊了。
+        // 现在只做一次源图 → 成品尺寸的重采样，圆边的半透明覆盖度按像素解析算（每像素 4×4 子样），
+        // 边缘照样平滑，图标细节一点不丢。
         internal static Bitmap MakeDisc(Image src, Color tint, int size)
         {
             if (src == null || size <= 0) return null;
-            const int SS = 4;
-            int big = size * SS;
 
             Bitmap art = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            try
+            using (Graphics g = Graphics.FromImage(art))
             {
-                using (Graphics g = Graphics.FromImage(art))
-                {
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                    g.CompositingQuality = CompositingQuality.HighQuality;
-                    g.DrawImage(src, new Rectangle(0, 0, size, size));
-                }
-            }
-            catch { }
-
-            Bitmap big2 = new Bitmap(big, big, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            using (Graphics g = Graphics.FromImage(big2))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.CompositingQuality = CompositingQuality.HighQuality;
-                g.Clear(Color.Transparent);
-
-                float c = big / 2f;
-                float rOut = (size / 2f - 0.5f) * SS;
-
-                // 圆盘：先铺图标主色，再把图标裁进圆里
-                using (GraphicsPath p = Gfx.Circle(new RectangleF(c - rOut, c - rOut, rOut * 2, rOut * 2)))
-                {
-                    using (SolidBrush tb = new SolidBrush(tint))
-                        g.FillPath(tb, p);
-                    GraphicsState st = g.Save();
-                    g.SetClip(p, CombineMode.Replace);
-                    g.DrawImage(art, new Rectangle(0, 0, big, big));
-                    g.Restore(st);
-                }
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                g.DrawImage(src, new Rectangle(0, 0, size, size));
             }
-            art.Dispose();
 
-            // 4×4 平均下采样：颜色按 alpha 加权，alpha 取平均，边缘就是一条平滑过渡
-            // 同样走 LockBits 整块算：原来逐像素 GetPixel/SetPixel，一个图标要几十万次调用，
-            // 图标一多（30 个以上）整个 Reload 就卡住一秒多
+            // 大图缩小会削弱对比：按比例补一点锐度，缩得越狠补得越多
+            float ratio = (float)Math.Max(src.Width, src.Height) / size;
+            if (ratio >= 1.5f) Gfx.Sharpen(art, ratio >= 3f ? 0.8f : 0.55f);
+
             Bitmap disc = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            System.Drawing.Imaging.BitmapData bdS = big2.LockBits(new Rectangle(0, 0, big, big),
+            System.Drawing.Imaging.BitmapData bdA = art.LockBits(new Rectangle(0, 0, size, size),
                 System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
             System.Drawing.Imaging.BitmapData bdD = disc.LockBits(new Rectangle(0, 0, size, size),
                 System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
             try
             {
-                int sStride = bdS.Stride, dStride = bdD.Stride;
-                byte[] sbuf = new byte[sStride * big];
-                System.Runtime.InteropServices.Marshal.Copy(bdS.Scan0, sbuf, 0, sbuf.Length);
+                int aStride = bdA.Stride, dStride = bdD.Stride;
+                byte[] abuf = new byte[aStride * size];
+                System.Runtime.InteropServices.Marshal.Copy(bdA.Scan0, abuf, 0, abuf.Length);
                 byte[] dbuf = new byte[dStride * size];
+
+                float cx = size / 2f, cy = size / 2f;
+                float rOut = size / 2f - 0.5f;
+                float r2 = rOut * rOut;
+                const int SUB = 4;
 
                 for (int y = 0; y < size; y++)
                 {
-                    int drow = y * dStride;
+                    int arow = y * aStride, drow = y * dStride;
                     for (int x = 0; x < size; x++)
                     {
-                        int sa = 0, sr = 0, sg = 0, sb2 = 0;
-                        for (int sy = 0; sy < SS; sy++)
+                        int hits = 0;
+                        for (int sy = 0; sy < SUB; sy++)
                         {
-                            int srow = (y * SS + sy) * sStride;
-                            for (int sx = 0; sx < SS; sx++)
+                            float py = y + (sy + 0.5f) / SUB - cy;
+                            float py2 = py * py;
+                            for (int sx = 0; sx < SUB; sx++)
                             {
-                                int i = srow + (x * SS + sx) * 4;   // BGRA
-                                int a = sbuf[i + 3];
-                                sa += a;
-                                sr += sbuf[i + 2] * a;              // R
-                                sg += sbuf[i + 1] * a;              // G
-                                sb2 += sbuf[i] * a;                 // B
+                                float px = x + (sx + 0.5f) / SUB - cx;
+                                if (px * px + py2 <= r2) hits++;
                             }
                         }
+
                         int di = drow + x * 4;
-                        if (sa == 0) { dbuf[di] = dbuf[di + 1] = dbuf[di + 2] = dbuf[di + 3] = 0; }
-                        else
+                        if (hits == 0)
                         {
-                            dbuf[di + 3] = (byte)Math.Round(sa / (float)(SS * SS));
-                            dbuf[di] = (byte)(sb2 / sa);
-                            dbuf[di + 1] = (byte)(sg / sa);
-                            dbuf[di + 2] = (byte)(sr / sa);
+                            dbuf[di] = dbuf[di + 1] = dbuf[di + 2] = dbuf[di + 3] = 0;
+                            continue;
                         }
+
+                        int ai = arow + x * 4;
+                        int artA = abuf[ai + 3];
+                        float k = artA / 255f;
+                        // 先铺图标主色，再把图标本身叠上去：颜色 = tint*(1-a) + 图标色*a
+                        dbuf[di] = (byte)Math.Round(tint.B * (1f - k) + abuf[ai] * k);
+                        dbuf[di + 1] = (byte)Math.Round(tint.G * (1f - k) + abuf[ai + 1] * k);
+                        dbuf[di + 2] = (byte)Math.Round(tint.R * (1f - k) + abuf[ai + 2] * k);
+                        dbuf[di + 3] = (byte)Math.Round(255f * hits / (SUB * SUB));
                     }
                 }
                 System.Runtime.InteropServices.Marshal.Copy(dbuf, 0, bdD.Scan0, dbuf.Length);
             }
             finally
             {
-                big2.UnlockBits(bdS);
+                art.UnlockBits(bdA);
                 disc.UnlockBits(bdD);
             }
-            big2.Dispose();
+            art.Dispose();
             return disc;
         }
-
         // 悬停放大倍数：0.28 相当于图标长到 82px 左右（半径各涨约 9px），
         // 竖向 9 颗时首尾正好还能塞进面板（面板上下各留 10px 边距）
         public const float HOVER_ZOOM = 0.28f;
+
+        // 圆盘烘焙尺寸：图标尺寸 × 放大上限 × 1.5。48px 图标烘到 96，
+        // 常显时是 96→48 的降采样（边缘更实），悬停放大约 62px 时也还是降采样，不发虚。
+        public static int BakeSize(int iconSize)
+        {
+            int bake = (int)Math.Ceiling(iconSize * (1f + HOVER_ZOOM * 1.08f) * 1.5f);
+            if (bake < iconSize * 2) bake = iconSize * 2;
+            return bake;
+        }
 
         // k = 本帧的缩放倍数（1 为常态，由悬停进度驱动）；shift = 沿栏方向的位移（邻居被“推开”的涟漪）
         public void Paint(Graphics g, int size, float alpha, float k, float shift, bool vert, bool mac)
@@ -738,9 +789,9 @@ namespace MyDock
             if (_disc == null || alpha <= 0.01f) return;
             float a = alpha > 1f ? 1f : alpha;
             if (k < 0.5f) k = 0.5f;
-            float d = size * k;
-            float dx = R.X + (size - d) * 0.5f + (vert ? 0f : shift);
-            float dy = R.Y + (size - d) * 0.5f + (vert ? shift : 0f);
+            float d = size * k * _popK;
+            float dx = R.X + (size - d) * 0.5f + (vert ? 0f : shift) + SX;
+            float dy = R.Y + (size - d) * 0.5f + (vert ? shift : 0f) + SY;
 
             // macOS 模板：倒影先画，1:1 完整镜像，超出可见高度的那部分本来就是透明的
             if (mac && _refl != null)
@@ -769,6 +820,10 @@ namespace MyDock
                 // 关键：用浮点缩放矩阵来画，缩放全程连续亚像素变化。
                 // 之前按 Math.Round 取整尺寸，放大过程会一像素一像素地跳，那就是“抖动”的来源。
                 GraphicsState st = g.Save();
+                // 圆盘是按住 96 烘的、常显要缩到 48：这里必须是高质量重采样，
+                // 否则双线性一缩，边缘会糊成一片
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.TranslateTransform(dx, dy);
                 float sc = d / _disc.Width;
                 g.ScaleTransform(sc, sc);
@@ -776,6 +831,66 @@ namespace MyDock
                             0, 0, _disc.Width, _disc.Height, GraphicsUnit.Pixel, ia);
                 g.Restore(st);
             }
+        }
+
+        // 换位：把「刚才还在旧槽位」这件事记下来，这一帧先按旧位置画，然后逐帧滑到新位置
+        public void ShiftFrom(int dx, int dy)
+        {
+            if (dx == 0 && dy == 0) return;
+            // 动画途中又被插了一次队（拖动很快时很常见）：从“当前画到的位置”续上新目标，
+            // 而不是从旧起点重来，否则会看到图标往回弹一下
+            _mvX0 = SX + dx;
+            _mvY0 = SY + dy;
+            _mvStart = Environment.TickCount;
+        }
+
+        public void Pop()
+        {
+            _popFrom = 1.16f;
+            _popK = _popFrom;
+            _popStart = Environment.TickCount;
+        }
+
+        private static float OutCubic(float t)
+        {
+            if (t < 0f) t = 0f;
+            if (t > 1f) t = 1f;
+            float u = 1f - t;
+            return 1f - u * u * u;
+        }
+
+        // 推进本颗图标自己的两个小动画，返回“这一帧还需要重画吗”
+        public bool AnimStep()
+        {
+            bool live = false;
+
+            if (_mvStart != 0 || SX != 0f || SY != 0f)
+            {
+                int el = Environment.TickCount - _mvStart;
+                if (el >= MOVE_MS) { SX = SY = 0f; _mvStart = 0; }
+                else if (el >= 0)
+                {
+                    float e = OutCubic(el / (float)MOVE_MS);
+                    SX = _mvX0 * (1f - e);
+                    SY = _mvY0 * (1f - e);
+                    live = true;
+                }
+            }
+
+            if (_popStart != 0)
+            {
+                int el2 = Environment.TickCount - _popStart;
+                if (el2 >= POP_MS) { _popK = 1f; _popStart = 0; }
+                else if (el2 >= 0)
+                {
+                    float e2 = OutCubic(el2 / (float)POP_MS);
+                    _popK = _popFrom + (1f - _popFrom) * e2;
+                    live = true;
+                }
+                else live = true;
+            }
+
+            return live;
         }
 
         public void Dispose()
@@ -1590,6 +1705,7 @@ namespace MyDock
         private int _forceUntil;      // Ctrl+Alt+D 强制呼出的有效期
         private bool _fkDown;
         private Point _dragOffset;
+        private bool _gateLogged;     // 「超出贴栏范围不换位」这句话只在每次拖出时记一行，避免刷日志
 
         // 连续放大（macOS Dock 手感）：_mag 是总强度 0~1，_magCoord 是光标在沿栏方向的坐标
         private float _mag;
@@ -2981,7 +3097,7 @@ namespace MyDock
         {
             foreach (DockItem it in _items) it.Dispose();
             _items.Clear();
-            DiscCache.Prune(_iconSize, _macStyle);      // 换过图标尺寸/皮肤后，旧尺寸的缓存没用了
+            DiscCache.Prune(DockItem.BakeSize(_iconSize), _macStyle);      // 换过图标尺寸/皮肤后，旧尺寸的缓存没用了
 
             int n = files.Count;
             DockItem[] arr = new DockItem[n];
@@ -2997,14 +3113,15 @@ namespace MyDock
                 if (!File.Exists(f) && !Directory.Exists(f)) return;
 
                 int t0 = Environment.TickCount;
-                Image img = IconLoader.Load(f, _iconSize);
+                // 源图直接按 shell 的原生大图（256）取，交给烘焙那一步一次性重采样到圆盘尺寸；
+                // 中间多插一道「先缩到某个中间尺寸」只会又糊一层
+                int bake = DockItem.BakeSize(_iconSize);
+                Image img = IconLoader.Load(f, Math.Max(256, bake * 2));
                 tLoad[i] = Environment.TickCount - t0;
                 if (img == null) { missing[i] = true; return; }
 
                 int t1 = Environment.TickCount;
-                int bake = (int)Math.Ceiling(_iconSize * (1f + DockItem.HOVER_ZOOM * 1.08f));
-                if (bake < _iconSize) bake = _iconSize;
-                string key = DiscCache.Key(f, _iconSize, _macStyle);
+                string key = DiscCache.Key(f, bake, _macStyle);
                 Bitmap disc = DiscCache.GetOrAdd(key, delegate
                 {
                     return _macStyle ? DockItem.MakeMacTile(img, bake)
@@ -3582,6 +3699,7 @@ namespace MyDock
 
                 bool needApply = false;
                 if (AnimateHover()) needApply = true;
+                if (AnimateItems()) needApply = true;
 
                 // 时间驱动的缓动：不受 timer 抖动影响，展开/收起都平顺
                 if (target != _targetT)
@@ -3996,6 +4114,14 @@ namespace MyDock
             return new Rectangle(eb.X - 24, eb.Bottom - band, eb.Width + 48, band + 2);
         }
 
+        // 推进每一颗图标自己的换位/落位动画：有值就说明这一帧还得重画
+        private bool AnimateItems()
+        {
+            bool live = false;
+            foreach (DockItem it in _items) if (it.AnimStep()) live = true;
+            return live;
+        }
+
         // 图标热区：让开白条 + 空隙，只有瞄到图标那一段才展开图标
         private Rectangle PanelHot()
         {
@@ -4292,6 +4418,7 @@ namespace MyDock
                     _itemDrag = false;
                     if (_ghost != null) _ghost.HideGhost();
                     ApplyLayout(null);
+                    it.Pop();               // 从浮影收回到槽位时缩一下，不要硬切
                     SaveOrder();
                     Log.Write("reorder saved");
                 }
@@ -4383,22 +4510,62 @@ namespace MyDock
 
             bool vert = IsVertical(_edge);
             int along = vert ? pc.Y : pc.X;
-            int newIdx = 0;
-            for (int i = 0; i < _items.Count; i++)
+
+            // 换位只在“贴着图标那一排”的范围里生效：
+            // 之前只比沿栏方向的坐标，鼠标往上/往外甩出去几十像素，远离面板还在跟远处那颗换位，
+            // 手感就是“手都离开这么远了图标自己还跳”。这里按垂直于栏的方向卡一条带子。
+            int rowA = int.MaxValue, rowB = int.MinValue;
+            foreach (DockItem it in _items)
             {
-                DockItem other = _items[i];
-                if (other == _pressItem) continue;
-                Rectangle ob = other.R;
-                int c = vert ? ob.Top + ob.Height / 2 : ob.Left + ob.Width / 2;
-                if (c < along) newIdx++;
+                int a = vert ? it.R.Left : it.R.Top;
+                int b = vert ? it.R.Right : it.R.Bottom;
+                if (a < rowA) rowA = a;
+                if (b > rowB) rowB = b;
             }
+            int cross = vert ? pc.X : pc.Y;
+            int guard = (int)Math.Round(_iconSize * 0.55f) + 10;
+            bool inBand = rowA != int.MaxValue && cross >= rowA - guard && cross <= rowB + guard;
+
+            if (!inBand && !_gateLogged)
+            {
+                _gateLogged = true;
+                Log.Write(string.Format("drag gate: cross={0} band={1}..{2} guard={3} -> 不换位", cross, rowA, rowB, guard));
+            }
+            else if (inBand) _gateLogged = false;
+
+            int newIdx = 0;
+            if (inBand)
+            {
+                for (int i = 0; i < _items.Count; i++)
+                {
+                    DockItem other = _items[i];
+                    if (other == _pressItem) continue;
+                    Rectangle ob = other.R;
+                    int c = vert ? ob.Top + ob.Height / 2 : ob.Left + ob.Width / 2;
+                    if (c < along) newIdx++;
+                }
+            }
+            else newIdx = _items.IndexOf(_pressItem);
             int cur = _items.IndexOf(_pressItem);
             if (newIdx != cur)
             {
+                // 记下换位前每颗图标在屏幕上的位置：换完之后按“旧位置 → 新槽位”的差值
+                // 给它们各自挂一段滑动动画，邻居是被“顺”着让出去的，而不是一帧瞬移
+                Dictionary<DockItem, Rectangle> was = new Dictionary<DockItem, Rectangle>();
+                foreach (DockItem it in _items) was[it] = it.R;
+
                 _items.RemoveAt(cur);
                 if (newIdx > _items.Count) newIdx = _items.Count;
                 _items.Insert(newIdx, _pressItem);
                 LayoutRects(Width, Height, _pressItem);
+
+                Rectangle old;
+                foreach (DockItem it in _items)
+                {
+                    if (it == _pressItem) continue;
+                    if (!was.TryGetValue(it, out old)) continue;
+                    it.ShiftFrom(old.X - it.R.X, old.Y - it.R.Y);
+                }
             }
 
             // 拖动阶段这颗图标只在浮影窗里出现（主窗口不画它），
@@ -4528,6 +4695,13 @@ namespace MyDock
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyIcon(IntPtr hIcon);
 
+        // 直接从 .ico 文件按指定尺寸取图标：PrivateExtractIcons 会挑最接近的原生尺寸再缩放，
+        // 比 SHGetFileInfo 强的地方是它认 IconFile —— .url 快捷方式那个“网页快捷方式”通用图标就是
+        // 这么来的（六个 Steam 游戏全显示成同一个白块）
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int PrivateExtractIcons(string lpszFile, int nIconIndex, int cxIcon, int cyIcon,
+            IntPtr[] phicon, IntPtr[] piconid, int nIcons, int flags);
+
         [ComImport, Guid("46EB5926-582E-4017-9FDF-E8998DAA0950"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IImageList
         {
@@ -4547,57 +4721,634 @@ namespace MyDock
 
         public static Image Load(string path, int size)
         {
-            IntPtr hIcon = IntPtr.Zero;
+            // 1) .url：自己读 IconFile 直接取图标
+            //    SHGetFileInfo 对 .url 只肯给那个统一的“网页快捷方式”图标（近白色），
+            //    六个 Steam 游戏全显示成同一块白饼就是这么来的
             try
             {
-                SHFILEINFO sfi = new SHFILEINFO();
-                IntPtr res = SHGetFileInfo(path, 0, ref sfi, (uint)Marshal.SizeOf(typeof(SHFILEINFO)), SHGFI_SYSICONINDEX);
-                if (res != IntPtr.Zero && sfi.iIcon >= 0)
-                {
-                    Guid iid = new Guid("46EB5926-582E-4017-9FDF-E8998DAA0950");
-                    IImageList il;
-                    if (SHGetImageList(SHIL_JUMBO, ref iid, out il) == 0 && il != null)
-                    {
-                        if (il.GetIcon(sfi.iIcon, ILD_TRANSPARENT, ref hIcon) == 0 && hIcon != IntPtr.Zero)
-                        {
-                            using (Icon ic = Icon.FromHandle(hIcon))
-                            {
-                                return Normalize(ic.ToBitmap(), size);
-                            }
-                        }
-                    }
-                }
+                Image urlIcon = FromUrlIco(path, size);
+                if (urlIcon != null) return urlIcon;
             }
             catch { }
-            finally
-            {
-                if (hIcon != IntPtr.Zero) { try { DestroyIcon(hIcon); } catch { } }
-            }
 
+            // 1b) .lnk：读它自己的目标程序 / IconLocation 去取图
+            //     shell 的 jumbo(256) 那一档对快捷方式会把左下角那枚“快捷方式箭头”角标一起烘进画布，
+            //     直接拿来用，每个图标上都会顶着一个蓝色小箭头；从目标 exe / ico 取就没有这个问题
+            try
+            {
+                Image lnkIcon = FromLnk(path, size);
+                if (lnkIcon != null) return lnkIcon;
+            }
+            catch { }
+
+            // 2) shell 图像列表：大中小三档都试，按“真实内容占比”挑一档
+            //    jumbo(256) 有时把 32px 的小图标画在一张 256 空画布中央，覆盖率只有 2%，
+            //    直接拿来用就是一颗芝麻大的图标 —— 必须回退到 32/48 那两档
+            try
+            {
+                Image best = FromShellList(path, size);
+                if (best != null) return best;
+            }
+            catch { }
+
+            // 3) 关联图标兜底
             try
             {
                 using (Icon ic = Icon.ExtractAssociatedIcon(path))
                 {
-                    if (ic != null) return Normalize(ic.ToBitmap(), size);
+                    if (ic != null) return Fit(ic.ToBitmap(), size);
+                }
+            }
+            catch { }
+
+            // 4) 全都不行：按文件名首字画一个占位图标，绝不在面板上留一块纯色
+            try { return LetterGlyph(path, size); }
+            catch { }
+            return null;
+        }
+
+        // ---------------------------------------------------------- .lnk
+        // 问 .lnk 要两样东西：目标程序、图标位置（IconLocation 形如 "C:\a\b.ico,3"）。
+        // 有 IconLocation 就用它（很多程序把图标单独放在 ico 里，比 exe 里那档还清楚），
+        // 否则用目标 exe 自己的图标。
+        private static Image FromLnk(string path, int size)
+        {
+            if (!Path.GetExtension(path).Equals(".lnk", StringComparison.OrdinalIgnoreCase)) return null;
+
+            string target = null, icon = null;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("WScript.Shell");
+                if (t == null) return null;
+                object shell = Activator.CreateInstance(t);
+                object lnk = t.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod,
+                    null, shell, new object[] { path });
+                target = (string)t.InvokeMember("TargetPath", System.Reflection.BindingFlags.GetProperty, null, lnk, null);
+                icon = (string)t.InvokeMember("IconLocation", System.Reflection.BindingFlags.GetProperty, null, lnk, null);
+            }
+            catch { return null; }
+
+            int idx = 0;
+            string iconFile = icon;
+            if (!string.IsNullOrEmpty(icon))
+            {
+                int comma = icon.LastIndexOf(',');
+                if (comma > 0)
+                {
+                    int tmp;
+                    if (int.TryParse(icon.Substring(comma + 1).Trim(), out tmp)) idx = tmp;
+                    iconFile = icon.Substring(0, comma).Trim();
+                }
+                iconFile = Environment.ExpandEnvironmentVariables(iconFile);
+            }
+
+            string src = null;
+            if (!string.IsNullOrEmpty(iconFile) && File.Exists(iconFile)) src = iconFile;
+            else if (!string.IsNullOrEmpty(target) && File.Exists(target)) { src = target; idx = 0; }
+            if (src == null) return null;
+
+            // 图标只带 32/48 那几档的，就别硬拉 256（拉出来是一团糊），按原生尺寸取再缩放
+            int want = NativeIcoSize(src, size);
+            IntPtr[] ph = new IntPtr[1];
+            IntPtr[] pid = new IntPtr[1];
+            int got = PrivateExtractIcons(src, idx, want, want, ph, pid, 1, 0);
+            if (got <= 0 || ph[0] == IntPtr.Zero) return null;
+            try
+            {
+                using (Icon ic = Icon.FromHandle(ph[0]))
+                {
+                    Bitmap raw = ic.ToBitmap();
+                    Image norm = Fit(raw, size);
+                    if (Coverage(norm) < 0.02) { norm.Dispose(); return null; }
+                    return norm;
+                }
+            }
+            finally { try { DestroyIcon(ph[0]); } catch { } }
+        }
+
+        // ---------------------------------------------------------- .url / .ico
+        private static Image FromUrlIco(string path, int size)
+        {
+            if (!Path.GetExtension(path).Equals(".url", StringComparison.OrdinalIgnoreCase)) return null;
+
+            string ico0 = IniValue(path, "IconFile");
+
+            // Steam 游戏的 .url 里那颗 ico 常常只带 32px（深岩银河、一起来扫雷这种，放大就是一坨糊），
+            // 但游戏自己的主程序里基本都带 256 的原生图标 —— 顺着 appid 摸到安装目录去取
+            try
+            {
+                Image steamIcon = FromSteamGame(path, ico0, size);
+                if (steamIcon != null) return steamIcon;
+            }
+            catch { }
+
+            string ico = ico0;
+            if (string.IsNullOrEmpty(ico) || !File.Exists(ico)) return null;
+
+            int idx = 0;
+            string sIdx = IniValue(path, "IconIndex");
+            if (sIdx != null) { int tmp; if (int.TryParse(sIdx.Trim(), out tmp)) idx = tmp; }
+
+            int want = NativeIcoSize(ico, size);
+            IntPtr[] ph = new IntPtr[1];
+            IntPtr[] pid = new IntPtr[1];
+            int got = PrivateExtractIcons(ico, idx, want, want, ph, pid, 1, 0);
+            if (got <= 0 || ph[0] == IntPtr.Zero) return null;
+            try
+            {
+                using (Icon ic = Icon.FromHandle(ph[0]))
+                {
+                    Bitmap raw = ic.ToBitmap();
+                    Image norm = Fit(raw, size);
+                    if (Coverage(norm) < 0.02) { norm.Dispose(); return null; }
+                    return norm;
+                }
+            }
+            finally { try { DestroyIcon(ph[0]); } catch { } }
+        }
+
+        // ---------------------------------------------------------- Steam 游戏
+        // .url 里的 URL 是 steam://rungameid/<appid>，IconFile 在 <Steam>\steam\games\xxx.ico。
+        // 顺着 appid 读 appmanifest_<appid>.acf 拿到安装目录，再从里面挑一颗“图标最满”的 exe：
+        // 同分时目录越浅越优先（主程序一般在根目录），名字贴近安装目录名的再加分。
+        private static Image FromSteamGame(string urlFile, string iconFile, int size)
+        {
+            string url = IniValue(urlFile, "URL");
+            if (string.IsNullOrEmpty(url)) return null;
+
+            int at = url.IndexOf("rungameid/", StringComparison.OrdinalIgnoreCase);
+            if (at < 0) return null;
+            int id;
+            string num = url.Substring(at + 10).Trim().TrimEnd('/');
+            if (!int.TryParse(num, out id) || id <= 0) return null;
+
+            if (string.IsNullOrEmpty(iconFile)) return null;
+
+            // 这颗 ico 自己就带 128 以上大图的话，没必要再去翻游戏目录（翻目录 + 逐个提图标是要花时间的）
+            if (NativeIcoSize(iconFile, size) >= 128) return null;
+
+            string gamesDir = Path.GetDirectoryName(iconFile);
+            if (string.IsNullOrEmpty(gamesDir)) return null;
+
+            // IconFile 在 <Steam>\steam\games\ 下面，而 steamapps 通常和 steam 目录同级，
+            // 所以从 games 的上一级、上两级各试一次，哪个下面有 steamapps 就用哪个
+            string steamRoot = null;
+            string up = Path.GetDirectoryName(gamesDir);
+            for (int i = 0; i < 2 && !string.IsNullOrEmpty(up); i++)
+            {
+                if (Directory.Exists(Path.Combine(up, "steamapps"))) { steamRoot = up; break; }
+                up = Path.GetDirectoryName(up);
+            }
+            if (steamRoot == null) return null;
+
+            string acf = Path.Combine(steamRoot, "steamapps", "appmanifest_" + id + ".acf");
+            if (!File.Exists(acf)) return null;
+            string inst = AcfValue(acf, "installdir");
+            if (string.IsNullOrEmpty(inst)) return null;
+            string gameDir = Path.Combine(steamRoot, "steamapps", "common", inst);
+            if (!Directory.Exists(gameDir)) return null;
+
+            string token = inst.ToLowerInvariant().Replace(" ", "").Replace("_", "").Replace("'", "");
+            List<string> exes = new List<string>();
+            try
+            {
+                foreach (string e in Directory.GetFiles(gameDir, "*.exe", SearchOption.AllDirectories))
+                {
+                    string n = Path.GetFileNameWithoutExtension(e).ToLowerInvariant();
+                    // 崩溃收集器 / 安装器 / 运行库 / 专用服务器都不是“这张脸”
+                    if (n.Contains("unins") || n.Contains("crash") || n.Contains("report")
+                        || n.Contains("vcredist") || n.Contains("redist") || n.Contains("setup")
+                        || n.Contains("server") || n.Contains("helper") || n.Contains("prereq")
+                        || n.Contains("installer")) continue;
+                    exes.Add(e);
+                    if (exes.Count >= 120) break;
+                }
+            }
+            catch { }
+            if (exes.Count == 0) return null;
+
+            string bestExe = null;
+            double bestScore = double.MinValue;
+            // 先按“便宜信号”排一遍：目录浅的优先（主程序一般在根目录）、名字贴安装目录名的优先、
+            // 体量小的优先。排完只对前几个去提图标，免得为了一个图标把几十个 exe 都读一遍
+            exes.Sort(delegate(string a, string b)
+            {
+                int da = a.Substring(gameDir.Length).TrimStart('\\').Split('\\').Length;
+                int db = b.Substring(gameDir.Length).TrimStart('\\').Split('\\').Length;
+                if (da != db) return da - db;
+                bool ta = Path.GetFileNameWithoutExtension(a).ToLowerInvariant().Replace("_", "").Replace(" ", "").StartsWith(token);
+                bool tb = Path.GetFileNameWithoutExtension(b).ToLowerInvariant().Replace("_", "").Replace(" ", "").StartsWith(token);
+                if (ta != tb) return ta ? -1 : 1;
+                try { return new FileInfo(a).Length.CompareTo(new FileInfo(b).Length); }
+                catch { return 0; }
+            });
+
+            int probe = Math.Min(exes.Count, 6);
+            for (int i = 0; i < probe; i++)
+            {
+                string e = exes[i];
+                IntPtr[] ph = new IntPtr[1];
+                IntPtr[] pid = new IntPtr[1];
+                int got = PrivateExtractIcons(e, 0, 256, 256, ph, pid, 1, 0);
+                if (got <= 0 || ph[0] == IntPtr.Zero) continue;
+                double cov = 0;
+                try
+                {
+                    using (Icon ic = Icon.FromHandle(ph[0]))
+                    {
+                        Bitmap raw = ic.ToBitmap();
+                        cov = Coverage(raw);
+                        raw.Dispose();
+                    }
+                }
+                catch { cov = 0; }
+                finally { try { DestroyIcon(ph[0]); } catch { } }
+
+                if (cov > bestScore) { bestScore = cov; bestExe = e; }
+                if (cov >= 0.90) break;      // 已经是一颗“铺满画布”的正规图标，不用再往后试了
+            }
+            if (bestExe == null) return null;
+
+            IntPtr[] ph2 = new IntPtr[1];
+            IntPtr[] pid2 = new IntPtr[1];
+            int got2 = PrivateExtractIcons(bestExe, 0, 256, 256, ph2, pid2, 1, 0);
+            if (got2 <= 0 || ph2[0] == IntPtr.Zero) return null;
+            try { Log.Write("steam icon " + id + " <- " + Path.GetFileName(bestExe)); } catch { }
+            try
+            {
+                using (Icon ic = Icon.FromHandle(ph2[0]))
+                {
+                    Bitmap raw = ic.ToBitmap();
+                    Image norm = Fit(raw, size);
+                    if (Coverage(norm) < 0.02) { norm.Dispose(); return null; }
+                    return norm;
+                }
+            }
+            finally { try { DestroyIcon(ph2[0]); } catch { } }
+        }
+
+        // 从 Valve 的 .acf（VDF 文本）里取一个键的值：形如  "installdir"		"Deep Rock Galactic"
+        private static string AcfValue(string file, string key)
+        {
+            try
+            {
+                string text = File.ReadAllText(file);
+                string pat = "\"" + key + "\"";
+                int i = text.IndexOf(pat, StringComparison.OrdinalIgnoreCase);
+                if (i < 0) return null;
+                int q1 = text.IndexOf('"', i + pat.Length);
+                if (q1 < 0) return null;
+                int q2 = text.IndexOf('"', q1 + 1);
+                if (q2 < 0) return null;
+                return text.Substring(q1 + 1, q2 - q1 - 1);
+            }
+            catch { }
+            return null;
+        }
+
+        // 读 .ico 头，挑一个“最接近但不超过 256”的原生尺寸：
+        // 明明只有 32px 的图标，硬要 256 出来就是一团糊的色块 —— 那正是“单色色块”的另一个来源
+        private static int NativeIcoSize(string file, int size)
+        {
+            try
+            {
+                using (FileStream fs = File.OpenRead(file))
+                {
+                    byte[] h = new byte[6];
+                    if (fs.Read(h, 0, 6) != 6) return 256;
+                    if (h[0] != 0 || h[1] != 0 || h[2] != 1 || h[3] != 0) return 256;   // 不是 .ico（可能是 dll/exe）
+                    int n = h[4] | (h[5] << 8);
+                    int best = 0;
+                    byte[] e = new byte[16];
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (fs.Read(e, 0, 16) != 16) break;
+                        int w = e[0] == 0 ? 256 : e[0];
+                        if (w > best) best = w;
+                    }
+                    if (best <= 0) return 256;
+                    return best > 256 ? 256 : best;
+                }
+            }
+            catch { return 256; }
+        }
+
+        private static string IniValue(string path, string key)
+        {
+            try
+            {
+                foreach (string line in File.ReadAllLines(path))
+                {
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    if (line.Substring(0, eq).Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
+                        return line.Substring(eq + 1).Trim();
                 }
             }
             catch { }
             return null;
         }
 
-        private static Image Normalize(Bitmap src, int size)
+        // ---------------------------------------------------------- shell 图像列表
+        private static Image FromShellList(string path, int size)
         {
-            int box = size;
-            Bitmap bmp = new Bitmap(box, box, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            SHFILEINFO sfi = new SHFILEINFO();
+            IntPtr res = SHGetFileInfo(path, 0, ref sfi, (uint)Marshal.SizeOf(typeof(SHFILEINFO)), SHGFI_SYSICONINDEX);
+            if (res == IntPtr.Zero || sfi.iIcon < 0) return null;
+
+            Image best = null;
+            double bestCov = -1;
+
+            // 4=jumbo(256) 2=48 0=32：先看大图，只有大图“基本是空画布”时才让位给小图
+            int[] kinds = new int[] { 4, 2, 0 };
+            for (int k = 0; k < kinds.Length; k++)
+            {
+                IntPtr hIcon = IntPtr.Zero;
+                try
+                {
+                    Guid iid = new Guid("46EB5926-582E-4017-9FDF-E8998DAA0950");
+                    IImageList il;
+                    if (SHGetImageList(kinds[k], ref iid, out il) != 0 || il == null) continue;
+                    if (il.GetIcon(sfi.iIcon, ILD_TRANSPARENT, ref hIcon) != 0 || hIcon == IntPtr.Zero) continue;
+
+                    Bitmap raw;
+                    using (Icon ic = Icon.FromHandle(hIcon)) raw = ic.ToBitmap();
+                    double cov = Coverage(raw);          // 先用“原始画布”的覆盖率判断这一档值不值得用
+                    if (cov > bestCov)
+                    {
+                        Image norm = Fit(raw, size);
+                        bestCov = cov;
+                        if (best != null) best.Dispose();
+                        best = norm;
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (hIcon != IntPtr.Zero) { try { DestroyIcon(hIcon); } catch { } }
+                }
+            }
+
+            if (best != null && bestCov >= 0.02) return best;
+            if (best != null) best.Dispose();
+            return null;
+        }
+
+        // 不透明像素占全部像素的比例（轮廓类图标覆盖率天生低，只是用来区分“有没有东西”）
+        private static double Coverage(Image img)
+        {
+            if (img == null) return 0;
+            Bitmap bmp = img as Bitmap;
+            bool owned = false;
+            if (bmp == null) { bmp = new Bitmap(img); owned = true; }
+            try
+            {
+                Rectangle rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+                System.Drawing.Imaging.BitmapData bd = bmp.LockBits(rect,
+                    System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                try
+                {
+                    int stride = bd.Stride, w = bmp.Width, h = bmp.Height;
+                    byte[] buf = new byte[stride * h];
+                    Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                    int hit = 0, tot = 0;
+                    for (int y = 0; y < h; y++)
+                    {
+                        int row = y * stride;
+                        for (int x = 0; x < w; x++)
+                        {
+                            tot++;
+                            if (buf[row + x * 4 + 3] >= 64) hit++;
+                        }
+                    }
+                    return tot == 0 ? 0 : hit / (double)tot;
+                }
+                finally { bmp.UnlockBits(bd); }
+            }
+            catch { return 0; }
+            finally { if (owned) bmp.Dispose(); }
+        }
+
+        // 先裁掉四周空白（大画布里塞了一颗小图标时，这一步能把它救回正常大小），再缩放到目标尺寸
+        // 对“整块不透明的浅色/深色方片”图标（豆包、QQ 这种白底方片 + 中间一张图），
+        // 还会再按“抠掉纯色底”取一次景：不然圆盘一裁，中间那张图只占半个图标，看着就是一团白/一块糊
+        private static Image Fit(Bitmap src, int size)
+        {
+            Rectangle box = new Rectangle(0, 0, src.Width, src.Height);
+            try
+            {
+                Rectangle content = AlphaBounds(src);
+                Color field = Color.Empty;
+                Rectangle inner = Rectangle.Empty;
+
+                // 只有“几乎填满整个画布、而且边框是接近纯白/纯黑的一色”才算方片图标
+                if (Coverage(src) >= 0.82)
+                {
+                    field = BorderColor(src);
+                    if (IsFlatField(field)) inner = FieldBounds(src, field, 92);
+                }
+
+                Rectangle take = content;
+                if (inner.Width > 0 && inner.Height > 0)
+                {
+                    double innerArea = inner.Width * (double)inner.Height / (src.Width * (double)src.Height);
+                    if (innerArea >= 0.20 && innerArea <= 0.86) take = inner;
+                }
+                else if (take.Width > 0 && take.Height > 0 &&
+                         !(take.Width < src.Width * 0.92 || take.Height < src.Height * 0.92))
+                {
+                    return Normalize(src, size, box);   // 内容本来就铺满画布，不用裁
+                }
+
+                if (take.Width > 0 && take.Height > 0)
+                {
+                    int grow = Math.Max(1, Math.Min(take.Width, take.Height) / 12);
+                    take.Inflate(grow, grow);
+                    box = Rectangle.Intersect(box, take);
+                    if (box.Width <= 0 || box.Height <= 0) box = new Rectangle(0, 0, src.Width, src.Height);
+                }
+            }
+            catch { }
+            return Normalize(src, size, box);
+        }
+
+        // 边框主色：取最外两圈里不透明像素的平均色
+        private static Color BorderColor(Bitmap bmp)
+        {
+            try
+            {
+                Rectangle rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+                System.Drawing.Imaging.BitmapData bd = bmp.LockBits(rect,
+                    System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                try
+                {
+                    int stride = bd.Stride, w = bmp.Width, h = bmp.Height;
+                    byte[] buf = new byte[stride * h];
+                    Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                    long r = 0, g = 0, b = 0; int n = 0;
+                    for (int y = 0; y < h; y++)
+                    {
+                        if (y > 1 && y < h - 2) continue;
+                        int row = y * stride;
+                        for (int x = 0; x < w; x++)
+                        {
+                            int i = row + x * 4;
+                            if (buf[i + 3] < 200) continue;
+                            b += buf[i]; g += buf[i + 1]; r += buf[i + 2]; n++;
+                        }
+                    }
+                    if (n == 0) return Color.Empty;
+                    return Color.FromArgb((int)(r / n), (int)(g / n), (int)(b / n));
+                }
+                finally { bmp.UnlockBits(bd); }
+            }
+            catch { return Color.Empty; }
+        }
+
+        // 接近纯白或纯黑的一色底才做“抠底取景”：彩色底的图标（微信、哔哩哔哩）本来就是整块图，
+        // 按底色抠会把中间的图形裁得七零八落
+        private static bool IsFlatField(Color c)
+        {
+            if (c == Color.Empty) return false;
+            int lo = Math.Min(c.R, Math.Min(c.G, c.B)), hi = Math.Max(c.R, Math.Max(c.G, c.B));
+            return lo >= 225 || hi <= 40;
+        }
+
+        // 把“和底色差得不多”的像素当背景，取剩下的内容包围盒
+        private static Rectangle FieldBounds(Bitmap bmp, Color field, int tol)
+        {
+            try
+            {
+                Rectangle rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+                System.Drawing.Imaging.BitmapData bd = bmp.LockBits(rect,
+                    System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                try
+                {
+                    int stride = bd.Stride, w = bmp.Width, h = bmp.Height;
+                    byte[] buf = new byte[stride * h];
+                    Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                    int x0 = w, y0 = h, x1 = -1, y1 = -1;
+                    for (int y = 0; y < h; y++)
+                    {
+                        int row = y * stride;
+                        for (int x = 0; x < w; x++)
+                        {
+                            int i = row + x * 4;
+                            if (buf[i + 3] < 128) continue;
+                            int d = Math.Abs(buf[i + 2] - field.R) + Math.Abs(buf[i + 1] - field.G) + Math.Abs(buf[i] - field.B);
+                            if (d <= tol) continue;
+                            if (x < x0) x0 = x;
+                            if (x > x1) x1 = x;
+                            if (y < y0) y0 = y;
+                            if (y > y1) y1 = y;
+                        }
+                    }
+                    if (x1 < x0 || y1 < y0) return Rectangle.Empty;
+                    return new Rectangle(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+                }
+                finally { bmp.UnlockBits(bd); }
+            }
+            catch { return Rectangle.Empty; }
+        }
+
+        private static Rectangle AlphaBounds(Bitmap bmp)
+        {
+            try
+            {
+                Rectangle rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+                System.Drawing.Imaging.BitmapData bd = bmp.LockBits(rect,
+                    System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                try
+                {
+                    int stride = bd.Stride, w = bmp.Width, h = bmp.Height;
+                    byte[] buf = new byte[stride * h];
+                    Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                    int x0 = w, y0 = h, x1 = -1, y1 = -1;
+                    for (int y = 0; y < h; y++)
+                    {
+                        int row = y * stride;
+                        for (int x = 0; x < w; x++)
+                        {
+                            if (buf[row + x * 4 + 3] < 16) continue;
+                            if (x < x0) x0 = x;
+                            if (x > x1) x1 = x;
+                            if (y < y0) y0 = y;
+                            if (y > y1) y1 = y;
+                        }
+                    }
+                    if (x1 < x0 || y1 < y0) return Rectangle.Empty;
+                    return new Rectangle(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+                }
+                finally { bmp.UnlockBits(bd); }
+            }
+            catch { return Rectangle.Empty; }
+        }
+
+        // 兜底占位：文件名首字 + 由名字散列出来的底色，至少一眼能认出是哪个快捷方式
+        private static Image LetterGlyph(string path, int size)
+        {
+            string name = Path.GetFileNameWithoutExtension(path);
+            if (string.IsNullOrEmpty(name)) name = Path.GetFileName(path);
+            string ch = name.Length > 0 ? name.Substring(0, 1) : "?";
+
+            Bitmap bmp = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+
+                int hh = 0;
+                foreach (char c in name) hh = (hh * 31 + c) & 0x7fffffff;
+                Color bg = HueColor(hh % 360, 0.42f, 0.52f);
+
+                using (GraphicsPath p = Gfx.Circle(new RectangleF(0.5f, 0.5f, size - 1f, size - 1f)))
+                using (SolidBrush b = new SolidBrush(bg))
+                    g.FillPath(b, p);
+
+                using (Font f = new Font("Microsoft YaHei UI", size * 0.42f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (StringFormat sf = new StringFormat())
+                {
+                    sf.Alignment = StringAlignment.Center;
+                    sf.LineAlignment = StringAlignment.Center;
+                    using (SolidBrush fb = new SolidBrush(Color.FromArgb(243, 255, 255, 255)))
+                        g.DrawString(ch, f, fb, new RectangleF(0f, 0f, size, size), sf);
+                }
+            }
+            return bmp;
+        }
+
+        internal static Color HueColor(int hue, float s, float l)
+        {
+            float c = (1f - Math.Abs(2f * l - 1f)) * s;
+            float x = c * (1f - Math.Abs((hue / 60f) % 2f - 1f));
+            float m = l - c / 2f;
+            float r, g, b;
+            if (hue < 60) { r = c; g = x; b = 0f; }
+            else if (hue < 120) { r = x; g = c; b = 0f; }
+            else if (hue < 180) { r = 0f; g = c; b = x; }
+            else if (hue < 240) { r = 0f; g = x; b = c; }
+            else if (hue < 300) { r = x; g = 0f; b = c; }
+            else { r = c; g = 0f; b = x; }
+            return Color.FromArgb((int)Math.Round((r + m) * 255), (int)Math.Round((g + m) * 255), (int)Math.Round((b + m) * 255));
+        }
+
+        private static Image Normalize(Bitmap src, int size, Rectangle box)
+        {
+            int box2 = size;
+            Bitmap bmp = new Bitmap(box2, box2, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
             Graphics g = Graphics.FromImage(bmp);
             g.Clear(Color.Transparent);
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.SmoothingMode = SmoothingMode.HighQuality;
 
-            int side = Math.Min(src.Width, src.Height);
-            Rectangle srcRect = new Rectangle((src.Width - side) / 2, (src.Height - side) / 2, side, side);
-            g.DrawImage(src, new Rectangle(0, 0, box, box), srcRect, GraphicsUnit.Pixel);
+            // 裁出来的内容按短边取正方形，保持图标本身的比例不变形
+            int side = Math.Min(box.Width, box.Height);
+            int cx = box.X + (box.Width - side) / 2;
+            int cy = box.Y + (box.Height - side) / 2;
+            Rectangle srcRect = new Rectangle(cx, cy, side, side);
+            g.DrawImage(src, new Rectangle(0, 0, box2, box2), srcRect, GraphicsUnit.Pixel);
             g.Dispose();
             src.Dispose();
             return bmp;

@@ -20,3 +20,6 @@ _build/
 *.bak.*
 *.prev*
 *.unsigned
+
+# 运行期数据：图标清单与排序
+items/

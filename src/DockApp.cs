@@ -452,16 +452,29 @@ namespace MyDock
         private readonly Bitmap _disc;
         private Bitmap _refl;        // macOS 模板：图标（含浅色外壳）的倒影，已垂直翻转 + 压扁 + alpha 渐变
 
+        private readonly bool _sharedDisc;   // 圆盘来自缓存时不能在 Dispose 里释放
+
         public DockItem(string path, Image img, int size)
-            : this(path, img, size, false) { }
+            : this(path, img, size, false, null) { }
 
         public DockItem(string path, Image img, int size, bool mac)
+            : this(path, img, size, mac, null) { }
+
+        public DockItem(string path, Image img, int size, bool mac, Bitmap prebaked)
         {
             TargetPath = path;
-            // 圆盘按“悬停放大后的最大尺寸”烘焙（含回弹的 5% 余量）：放大时接近 1:1 贴图，不发虚
-            int bake = (int)Math.Ceiling(size * (1f + HOVER_ZOOM * 1.08f));
-            if (bake < size) bake = size;
-            _disc = mac ? MakeMacTile(img, bake) : MakeDisc(img, TintOf(img), bake);
+            if (prebaked != null)
+            {
+                _disc = prebaked;
+                _sharedDisc = true;
+            }
+            else
+            {
+                // 圆盘按“悬停放大后的最大尺寸”烘焙（含回弹的 5% 余量）：放大时接近 1:1 贴图，不发虚
+                int bake = (int)Math.Ceiling(size * (1f + HOVER_ZOOM * 1.08f));
+                if (bake < size) bake = size;
+                _disc = mac ? MakeMacTile(img, bake) : MakeDisc(img, TintOf(img), bake);
+            }
             if (mac && _disc != null) _refl = MakeReflection(_disc);
         }
 
@@ -489,7 +502,7 @@ namespace MyDock
             return p;
         }
 
-        private static Bitmap MakeMacTile(Image src, int size)
+        internal static Bitmap MakeMacTile(Image src, int size)
         {
             if (src == null || size <= 0) return null;
             Bitmap bmp = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
@@ -572,7 +585,8 @@ namespace MyDock
         }
 
         // 取图标自身的平均色，作为圆形底盘的颜色（透明底图标也不会露出方角）
-        private static Color TintOf(Image img)
+        // 用 LockBits 整块读，不再逐像素 GetPixel —— 图标一多，GetPixel 就是最大的耗时点
+        internal static Color TintOf(Image img)
         {
             if (img == null) return Pal.Panel;
             Color avg = Pal.Panel;
@@ -580,18 +594,31 @@ namespace MyDock
             {
                 using (Bitmap bmp = new Bitmap(img))
                 {
-                    int r = 0, g = 0, b = 0, n = 0;
-                    int step = bmp.Width > 96 ? 2 : 1;
-                    for (int y = 0; y < bmp.Height; y += step)
+                    Rectangle rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+                    System.Drawing.Imaging.BitmapData bd = bmp.LockBits(rect,
+                        System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                    try
                     {
-                        for (int x = 0; x < bmp.Width; x += step)
+                        int stride = bd.Stride, w = bmp.Width, h = bmp.Height;
+                        byte[] buf = new byte[stride * h];
+                        System.Runtime.InteropServices.Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                        int step = w > 96 ? 2 : 1;
+                        long r = 0, g = 0, b = 0, n = 0;
+                        for (int y = 0; y < h; y += step)
                         {
-                            Color c = bmp.GetPixel(x, y);
-                            if (c.A < 210) continue;
-                            r += c.R; g += c.G; b += c.B; n++;
+                            int row = y * stride;
+                            for (int x = 0; x < w; x += step)
+                            {
+                                int i = row + x * 4;
+                                byte a = buf[i + 3];
+                                if (a < 210) continue;            // BGRA
+                                b += buf[i]; g += buf[i + 1]; r += buf[i + 2]; n++;
+                            }
                         }
+                        if (n > 0)
+                            avg = Color.FromArgb((int)(r / n), (int)(g / n), (int)(b / n));
                     }
-                    if (n > 0) avg = Color.FromArgb(r / n, g / n, b / n);
+                    finally { bmp.UnlockBits(bd); }
                 }
             }
             catch { }
@@ -601,7 +628,7 @@ namespace MyDock
         // 烘一张真正带 alpha 的圆盘：4×4 超采样同时求“颜色”和“覆盖度”，
         // 得到正确的半透明边缘。窗口是分层窗口，DWM 直接和桌面合成，
         // 所以既没有透明键混出来的黑边，也没有二值化产生的锯齿。
-        private static Bitmap MakeDisc(Image src, Color tint, int size)
+        internal static Bitmap MakeDisc(Image src, Color tint, int size)
         {
             if (src == null || size <= 0) return null;
             const int SS = 4;
@@ -646,28 +673,56 @@ namespace MyDock
             art.Dispose();
 
             // 4×4 平均下采样：颜色按 alpha 加权，alpha 取平均，边缘就是一条平滑过渡
+            // 同样走 LockBits 整块算：原来逐像素 GetPixel/SetPixel，一个图标要几十万次调用，
+            // 图标一多（30 个以上）整个 Reload 就卡住一秒多
             Bitmap disc = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            for (int y = 0; y < size; y++)
+            System.Drawing.Imaging.BitmapData bdS = big2.LockBits(new Rectangle(0, 0, big, big),
+                System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            System.Drawing.Imaging.BitmapData bdD = disc.LockBits(new Rectangle(0, 0, size, size),
+                System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try
             {
-                for (int x = 0; x < size; x++)
+                int sStride = bdS.Stride, dStride = bdD.Stride;
+                byte[] sbuf = new byte[sStride * big];
+                System.Runtime.InteropServices.Marshal.Copy(bdS.Scan0, sbuf, 0, sbuf.Length);
+                byte[] dbuf = new byte[dStride * size];
+
+                for (int y = 0; y < size; y++)
                 {
-                    int sa = 0, sr = 0, sg = 0, sb2 = 0;
-                    for (int sy = 0; sy < SS; sy++)
+                    int drow = y * dStride;
+                    for (int x = 0; x < size; x++)
                     {
-                        for (int sx = 0; sx < SS; sx++)
+                        int sa = 0, sr = 0, sg = 0, sb2 = 0;
+                        for (int sy = 0; sy < SS; sy++)
                         {
-                            Color p = big2.GetPixel(x * SS + sx, y * SS + sy);
-                            int a = p.A;
-                            sa += a; sr += p.R * a; sg += p.G * a; sb2 += p.B * a;
+                            int srow = (y * SS + sy) * sStride;
+                            for (int sx = 0; sx < SS; sx++)
+                            {
+                                int i = srow + (x * SS + sx) * 4;   // BGRA
+                                int a = sbuf[i + 3];
+                                sa += a;
+                                sr += sbuf[i + 2] * a;              // R
+                                sg += sbuf[i + 1] * a;              // G
+                                sb2 += sbuf[i] * a;                 // B
+                            }
+                        }
+                        int di = drow + x * 4;
+                        if (sa == 0) { dbuf[di] = dbuf[di + 1] = dbuf[di + 2] = dbuf[di + 3] = 0; }
+                        else
+                        {
+                            dbuf[di + 3] = (byte)Math.Round(sa / (float)(SS * SS));
+                            dbuf[di] = (byte)(sb2 / sa);
+                            dbuf[di + 1] = (byte)(sg / sa);
+                            dbuf[di + 2] = (byte)(sr / sa);
                         }
                     }
-                    if (sa == 0) disc.SetPixel(x, y, Color.Transparent);
-                    else
-                    {
-                        int alpha = (int)Math.Round(sa / (float)(SS * SS));
-                        disc.SetPixel(x, y, Color.FromArgb(alpha, sr / sa, sg / sa, sb2 / sa));
-                    }
                 }
+                System.Runtime.InteropServices.Marshal.Copy(dbuf, 0, bdD.Scan0, dbuf.Length);
+            }
+            finally
+            {
+                big2.UnlockBits(bdS);
+                disc.UnlockBits(bdD);
             }
             big2.Dispose();
             return disc;
@@ -725,7 +780,7 @@ namespace MyDock
 
         public void Dispose()
         {
-            if (_disc != null) _disc.Dispose();
+            if (!_sharedDisc && _disc != null) _disc.Dispose();   // 缓存的圆盘是公用的，交给缓存自己管
             if (_refl != null) _refl.Dispose();
         }
 
@@ -1482,6 +1537,7 @@ namespace MyDock
         private const int GAP_OUT = 14;    // 白条到屏幕边、以及白条到底卡的空隙（两处一样宽）
         private const int CARD_PAD = 10;   // 底卡在图标外侧留的边
         private int _gap = 6;              // 图标间距（设置里可调 0~24）
+        private int _gapEff = 6;           // 实际排版用的间距：图标太多、面板塞不下时自动收窄
         private const int PAD = 10;        // 两端留白
         private const int MIN_LEN = 150;   // 最小长度
         private const int SNAP_DIST = 36;  // 靠近边缘多少像素以内才吸附
@@ -2115,7 +2171,7 @@ namespace MyDock
                         float[] ord = new float[n];
                         const float ZOOM = DockItem.HOVER_ZOOM;
 
-                        int step = _iconSize + _gap;
+                        int step = _iconSize + _gapEff;
                         if (step < 1) step = 1;
                         Rectangle r0 = _items[0].R;
                         int baseC = vert ? (r0.Y + r0.Height / 2) : (r0.X + r0.Width / 2);
@@ -2874,6 +2930,7 @@ namespace MyDock
         // ------------------------------------------------------------ 加载图标
         private void Reload()
         {
+            int t0 = Environment.TickCount;
             try { if (!Directory.Exists(_itemsDir)) Directory.CreateDirectory(_itemsDir); }
             catch { }
             BuildItemsFrom(CollectItemFiles());
@@ -2881,7 +2938,7 @@ namespace MyDock
             UpdateWorkArea();
             ApplyPosition();
             _itemsSig = ItemsSig();
-            Log.Write("reload n=" + _items.Count);
+            Log.Write("reload n=" + _items.Count + " ms=" + (Environment.TickCount - t0));
         }
 
         // 按 items 目录 + order.txt 得出“当前应该在栏里”的文件列表
@@ -2924,15 +2981,50 @@ namespace MyDock
         {
             foreach (DockItem it in _items) it.Dispose();
             _items.Clear();
+            DiscCache.Prune(_iconSize, _macStyle);      // 换过图标尺寸/皮肤后，旧尺寸的缓存没用了
 
-            foreach (string f in files)
+            int n = files.Count;
+            DockItem[] arr = new DockItem[n];
+            int[] tLoad = new int[n];
+            int[] tBake = new int[n];
+            bool[] missing = new bool[n];
+
+            // 图标读取和圆盘烘焙都放在线程池里并行做：一个 64px 图标要读 shell 图标 + 4×4 超采样烘焙，
+            // 30 个以上就是一秒多的串行阻塞，界面这段时间完全不响应
+            System.Threading.Tasks.Parallel.For(0, n, delegate(int i)
             {
-                if (!File.Exists(f) && !Directory.Exists(f)) continue;
+                string f = files[i];
+                if (!File.Exists(f) && !Directory.Exists(f)) return;
+
+                int t0 = Environment.TickCount;
                 Image img = IconLoader.Load(f, _iconSize);
-                if (img == null) Log.Write("icon null: " + Path.GetFileName(f));
-                DockItem item = new DockItem(f, img, _iconSize, _macStyle);
-                _items.Add(item);
+                tLoad[i] = Environment.TickCount - t0;
+                if (img == null) { missing[i] = true; return; }
+
+                int t1 = Environment.TickCount;
+                int bake = (int)Math.Ceiling(_iconSize * (1f + DockItem.HOVER_ZOOM * 1.08f));
+                if (bake < _iconSize) bake = _iconSize;
+                string key = DiscCache.Key(f, _iconSize, _macStyle);
+                Bitmap disc = DiscCache.GetOrAdd(key, delegate
+                {
+                    return _macStyle ? DockItem.MakeMacTile(img, bake)
+                                     : DockItem.MakeDisc(img, DockItem.TintOf(img), bake);
+                });
+                tBake[i] = Environment.TickCount - t1;
+
+                arr[i] = new DockItem(f, null, _iconSize, _macStyle, disc);
+                img.Dispose();          // 圆盘已经烘好，源图用完就放掉
+            });
+
+            int tLoadSum = 0, tBakeSum = 0;
+            for (int i = 0; i < n; i++)
+            {
+                tLoadSum += tLoad[i];
+                tBakeSum += tBake[i];
+                if (arr[i] != null) _items.Add(arr[i]);
+                if (missing[i]) Log.Write("icon null: " + Path.GetFileName(files[i]));
             }
+            if (_items.Count > 8) Log.Write("build n=" + _items.Count + " icon=" + tLoadSum + "ms bake=" + tBakeSum + "ms");
         }
 
         private string ItemsSig()
@@ -3002,11 +3094,35 @@ namespace MyDock
             int padCard2 = _macStyle ? 14 : CARD_PAD;
             int thick = GAP_OUT + HANDLE_T + GAP_OUT + padCard2 + refl + _iconSize + zoomRoom;
             int slots = _items.Count < 1 ? 1 : _items.Count;
-            int content = slots * (_iconSize + _gap) - _gap;
-            if (ClockVisible()) content += _gap + ClockWidth();
+
             // 长度方向留出“悬停放大 + 回弹 + 邻居推开”的余量，否则最外侧那颗放大时会被窗口裁掉
             int slack = (int)Math.Ceiling(_iconSize * (DockItem.HOVER_ZOOM * 1.08f) / 2f) + (int)PUSH_PX + 6;
-            int len = content + (PAD + slack) * 2;
+            int fixedPart = (PAD + slack) * 2;
+            int clockW = ClockVisible() ? ClockWidth() : 0;
+
+            // 图标太多时面板会撑出屏幕（2560 宽塞 30 颗 64px 就要 2580px）：
+            // 先自动收图标间距，实在塞不下再交给下面钳住长度。
+            int gapEff = _gap;
+            int avail = IsVertical(e) ? _workArea.Height : _workArea.Width;
+            if (avail > 200 && slots > 1)
+            {
+                int need = slots * _iconSize + (slots - 1) * gapEff;
+                if (clockW > 0) need += gapEff + clockW;
+                if (fixedPart + need > avail)
+                {
+                    int room = avail - fixedPart - slots * _iconSize - (clockW > 0 ? clockW : 0);
+                    int g = room / Math.Max(1, slots - (clockW > 0 ? 0 : 1));
+                    if (g < 0) g = 0;
+                    if (g > _gap) g = _gap;
+                    gapEff = g;
+                }
+            }
+            _gapEff = gapEff;
+
+            int content = slots * (_iconSize + gapEff) - gapEff;
+            if (clockW > 0) content += gapEff + clockW;
+            int len = content + fixedPart;
+            if (avail > 200 && len > avail) len = avail;      // 间距已经归零还塞不下：面板钳在可用长度内
             if (len < MIN_LEN) len = MIN_LEN;
             return IsVertical(e) ? new Size(thick, len) : new Size(len, thick);
         }
@@ -3062,10 +3178,10 @@ namespace MyDock
 
             int total = vert ? h : w;
             int slots = _items.Count;
-            int iconContent = slots * (_iconSize + _gap) - _gap;
+            int iconContent = slots * (_iconSize + _gapEff) - _gapEff;
             if (iconContent < 24) iconContent = 24;
             int clockW = ClockVisible() ? ClockWidth() : 0;
-            int content = iconContent + (clockW > 0 ? _gap + clockW : 0);
+            int content = iconContent + (clockW > 0 ? _gapEff + clockW : 0);
 
             // 白条长度 = 面板长度的百分比；上限永远压在“最外那颗图标的边缘”上，不会伸出去
             int barLen = (int)Math.Round(total * _barPct / 100.0);
@@ -3106,14 +3222,14 @@ namespace MyDock
                     int x = (_edge == DockEdge.Right)
                         ? w - iconOff - _iconSize
                         : iconOff;
-                    r = new Rectangle(x, start + i * (_iconSize + _gap), _iconSize, _iconSize);
+                    r = new Rectangle(x, start + i * (_iconSize + _gapEff), _iconSize, _iconSize);
                 }
                 else
                 {
                     int y = (_edge == DockEdge.Top)
                         ? iconOff
                         : h - iconOff - _iconSize;
-                    r = new Rectangle(start + i * (_iconSize + _gap), y, _iconSize, _iconSize);
+                    r = new Rectangle(start + i * (_iconSize + _gapEff), y, _iconSize, _iconSize);
                 }
                 it.R = r;
             }
@@ -3122,7 +3238,7 @@ namespace MyDock
             if (clockW > 0)
             {
                 int cy = (_edge == DockEdge.Top) ? iconOff : h - iconOff - _iconSize;
-                _clockRect = new Rectangle(start + iconContent + _gap, cy, clockW, _iconSize);
+                _clockRect = new Rectangle(start + iconContent + _gapEff, cy, clockW, _iconSize);
             }
             else _clockRect = Rectangle.Empty;
 
@@ -4485,6 +4601,73 @@ namespace MyDock
             g.Dispose();
             src.Dispose();
             return bmp;
+        }
+    }
+
+    // ---------------------------------------------------------------- 圆盘缓存
+    // 同一个快捷方式同一尺寸/皮肤的圆盘只烘一次：往栏里再加一颗图标时，其余几十颗
+    // 不需要重新读图标、重新 4×4 超采样，重载从「一秒多」降到「几毫秒」。
+    // key 里带文件修改时间，快捷方式被改过（换了图标）会自动重烘。
+    internal static class DiscCache
+    {
+        private static readonly Dictionary<string, Bitmap> _map =
+            new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object _lk = new object();
+
+        public static string Key(string path, int size, bool mac)
+        {
+            string tail = "|" + size + "|" + (mac ? 1 : 0);
+            try
+            {
+                FileInfo fi = new FileInfo(path);
+                return path + tail + "|" + fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;
+            }
+            catch { return path + tail; }
+        }
+
+        public static Bitmap GetOrAdd(string key, Func<Bitmap> make)
+        {
+            lock (_lk)
+            {
+                Bitmap hit;
+                if (_map.TryGetValue(key, out hit) && hit != null) return hit;
+            }
+
+            Bitmap nb = make();
+            if (nb == null) return null;
+
+            lock (_lk)
+            {
+                Bitmap ex;
+                if (_map.TryGetValue(key, out ex) && ex != null) { nb.Dispose(); return ex; }
+                _map[key] = nb;
+                return nb;
+            }
+        }
+
+        // 只留当前尺寸/皮肤的条目：换过尺寸后旧图没人引用了，正好清掉
+        public static void Prune(int size, bool mac)
+        {
+            string tail = "|" + size + "|" + (mac ? 1 : 0) + "|";
+            lock (_lk)
+            {
+                List<string> dead = null;
+                foreach (string k in _map.Keys)
+                {
+                    if (k.IndexOf(tail, StringComparison.Ordinal) < 0)
+                    {
+                        if (dead == null) dead = new List<string>();
+                        dead.Add(k);
+                    }
+                }
+                if (dead == null) return;
+                foreach (string k in dead)
+                {
+                    Bitmap b;
+                    if (_map.TryGetValue(k, out b) && b != null) { try { b.Dispose(); } catch { } }
+                    _map.Remove(k);
+                }
+            }
         }
     }
 }

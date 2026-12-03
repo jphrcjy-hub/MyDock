@@ -2,6 +2,7 @@
 dock.ini
 dock.ini.bak
 dock.log
+update_check.txt
 items/*.lnk
 items/order.txt
 

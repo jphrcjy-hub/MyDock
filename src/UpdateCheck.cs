@@ -399,13 +399,17 @@ namespace MyDock
                 u = j.IndexOf("\"browser_download_url\"", u + 20, StringComparison.Ordinal);
             }
             if (u < 0) return "";
-            int start = Math.Max(0, u - 4000);
-            string seg = j.Substring(start, u - start);
-            int k = seg.LastIndexOf("\"id\":", StringComparison.Ordinal);
+            // 资产对象里 "url": ".../releases/assets/<id>" 一定排在 browser_download_url 之前，
+            // 而且中间隔着上传者信息，距离可能上千字符——所以直接回找最近的 /releases/assets/，
+            // 不再用固定窗口去猜 "id":（那会抓到 release 自己的 id，校验脚本就下错文件）
+            const string mark = "/releases/assets/";
+            int k = j.LastIndexOf(mark, u, StringComparison.Ordinal);
             if (k < 0) return "";
-            string id = JLong(seg.Substring(k), "id");
-            if (id == "0") return "";
-            return "https://api.github.com/repos/" + Repo + "/releases/assets/" + id;
+            int st = k + mark.Length;
+            int en = st;
+            while (en < j.Length && j[en] >= '0' && j[en] <= '9') en++;
+            if (en == st) return "";
+            return "https://api.github.com/repos/" + Repo + "/releases/assets/" + j.Substring(st, en - st);
         }
 
         // 发布说明里写的 SHA256: xxxx（区分大小写无所谓）

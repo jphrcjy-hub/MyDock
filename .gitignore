@@ -13,3 +13,9 @@ _new*.exe
 _rel*.exe
 bin/
 obj/
+_build/
+
+# 本地备份 / 旧版 exe
+*.bak.*
+*.prev*
+*.unsigned

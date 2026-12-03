@@ -1557,6 +1557,7 @@ namespace MyDock
         private int _lastSigCheck;
         private System.Windows.Forms.Timer _pvTimer;   // 设置窗口实时预览的节流器
         private int _pvSize, _pvBg, _pvBar, _pvGap, _pvAlpha;
+        private string _pvMonitor;
         private List<string> _pvPaths;
         private bool _pvOn;
         private readonly List<DockItem> _items = new List<DockItem>();
@@ -1570,6 +1571,7 @@ namespace MyDock
         private Rectangle _workArea;
         private bool _autoUpdate = true;       // 启动时静默检查一次更新（默认开，只提示不下载）
         private RelInfo _updInfo;              // 最近一次检查结果，供设置窗和菜单用
+        private string _monitor = "auto";      // 显示器：auto=跟随快捷栏所在屏，\\.\DISPLAYn=指定某块屏，all=所有屏拼成一整块后整体居中
 
         // 图标拖动排序状态
         private DockItem _pressItem;
@@ -1609,6 +1611,7 @@ namespace MyDock
             BuildMenu();
             LoadSettings();
             if (!_hideTaskbar) TaskbarCtl.RepairLeftover();   // 上次被强杀留下的 auto-hide 善后
+            NormalizeMonitor();
             UpdateWorkArea();
             ApplyLook();
 
@@ -2297,11 +2300,13 @@ namespace MyDock
             int oldSize = _iconSize, oldBg = _bgStyle, oldBar = _barPct, oldGap = _gap, oldAlpha = _alphaPct;
             bool oldHide = _hideTaskbar, oldNoHide = _noHide;
             bool pending = false;
+            string oldMon = _monitor;
+            double oldRatio = _ratio;
             string oldDesk = _desktopDir;
             try
             {
                 using (SettingsForm f = new SettingsForm(_desktopDir, _itemsDir, _iconSize, _bgStyle, _barPct, _gap, CollectItemFiles(), IsAutoStart(),
-                        delegate(int count, int icon, int gap) { return MaxBarPct(count, icon, gap); }, _alphaPct, _hideTaskbar, _noHide, _autoUpdate, _updInfo))
+                        delegate(int count, int icon, int gap) { return MaxBarPct(count, icon, gap); }, _alphaPct, _hideTaskbar, _noHide, _monitor, _autoUpdate, _updInfo))
                 {
                     f.Changed += delegate { QueuePreview(f); };
                     // 设置窗打开期间自己先不置顶，不然顶在最上面会把设置窗压住；关掉后恢复
@@ -2326,6 +2331,9 @@ namespace MyDock
                         _desktopDir = f.DesktopDir;
                         _hideTaskbar = f.HideTaskbar;
                         _noHide = f.NoHide;
+                        string newMon = f.Monitor;
+                        if (newMon != _monitor) { _monitor = newMon; _ratio = 0.5; }   // 换屏后重新居中
+                        NormalizeMonitor();
                         _autoUpdate = f.AutoUpdate;
                         pending = f.UpdatePending;
                         try
@@ -2352,6 +2360,8 @@ namespace MyDock
                         _desktopDir = oldDesk;
                         _hideTaskbar = oldHide;
                         _noHide = oldNoHide;
+                        _monitor = oldMon;
+                        _ratio = oldRatio;
                         try
                         {
                             if (_hideTaskbar && !TaskbarCtl.Hidden) TaskbarCtl.Hide();
@@ -2398,6 +2408,7 @@ namespace MyDock
             _pvBar = f.BarPct;
             _pvAlpha = f.AlphaPct;
             _pvGap = f.Gap;
+            _pvMonitor = f.Monitor;
             _pvPaths = new List<string>(f.ItemPaths);
             _pvPending = true;
             if (_pvTimer == null)
@@ -2436,6 +2447,14 @@ namespace MyDock
             _barPct = _pvBar;
             _alphaPct = _pvAlpha;
             _gap = _pvGap;
+            // 换显示器：立刻搬过去并重新居中（自由悬浮模式下坐标是绝对的，不受影响）
+            if (!_floating && _pvMonitor != null && _pvMonitor != _monitor)
+            {
+                _monitor = _pvMonitor;
+                _ratio = 0.5;
+                NormalizeMonitor();
+                UpdateWorkArea();
+            }
             if (rebuild) BuildItemsFrom(_pvPaths);
             ApplyLook();
             ApplyLayout(null);
@@ -2688,6 +2707,13 @@ namespace MyDock
                             _alphaPct = n;
                         }
                     }
+                    else if (k == "monitor")
+                    {
+                        // auto（跟随所在屏） / all（所有屏整体居中） / \\.\DISPLAYn（固定某块屏）
+                        if (string.Equals(v, "auto", StringComparison.OrdinalIgnoreCase)) _monitor = "auto";
+                        else if (string.Equals(v, "all", StringComparison.OrdinalIgnoreCase)) _monitor = "all";
+                        else if (v.Length > 0) _monitor = v;
+                    }
                     else if (k == "hidetaskbar") _hideTaskbar = (v == "1");
                     else if (k == "nohide") _noHide = (v == "1");
                     else if (k == "update") _autoUpdate = (v == "1");
@@ -2711,8 +2737,10 @@ namespace MyDock
             {
                 File.WriteAllText(_iniPath,
                     "# MyDock 配置：edge=Left/Top/Right/Bottom，或 free(自由悬浮)  ratio=沿边位置0~1  x/y=悬浮坐标\r\n" +
+                    "# monitor=auto(跟随快捷栏所在屏) / all(所有屏拼成一块整体居中) / \\\\.\\DISPLAYn(固定某块屏)\r\n" +
                     "edge=" + (_floating ? "Free" : _edge.ToString()) + "\r\n" +
                     "ratio=" + _ratio.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + "\r\n" +
+                    "monitor=" + _monitor + "\r\n" +
                     "x=" + _floatX + "\r\n" +
                     "y=" + _floatY + "\r\n" +
                     "icon=" + _iconSize + "\r\n" +
@@ -3846,22 +3874,103 @@ namespace MyDock
             return r;
         }
 
+        // ------------------------------------------------------------ 多显示器
+        // 显示器编号固定为「1 = 主显示器，其余按从左到右、从上到下排」，
+        // 这样同一套编号在设置窗和内部解析里永远一致，插拔后也只在末尾增减。
+        private static List<Screen> ScreenList()
+        {
+            List<Screen> list = new List<Screen>();
+            Screen prim = Screen.PrimaryScreen;
+            if (prim != null) list.Add(prim);
+            List<Screen> rest = new List<Screen>();
+            foreach (Screen s in Screen.AllScreens)
+                if (prim == null || s.DeviceName != prim.DeviceName) rest.Add(s);
+            rest.Sort(delegate(Screen a, Screen b)
+            {
+                if (a.Bounds.Left != b.Bounds.Left) return a.Bounds.Left - b.Bounds.Left;
+                return a.Bounds.Top - b.Bounds.Top;
+            });
+            list.AddRange(rest);
+            return list;
+        }
+
+        // 某块屏真正可用的区域：任务栏藏起来、explorer 还没把工作区让出来时按屏幕边界算，
+        // 免得 Dock 悬在任务栏上沿那条空档里；任务栏一出现，工作区缩小，Dock 自动吸回去。
+        private static Rectangle MonitorArea(Screen s)
+        {
+            Rectangle wa = s.WorkingArea;
+            if (TaskbarCtl.Hidden && (wa.Width < s.Bounds.Width || wa.Height < s.Bounds.Height))
+                wa = s.Bounds;
+            return wa;
+        }
+
+        private Screen FindMonitor()
+        {
+            if (_monitor == "auto" || _monitor == "all") return null;
+            foreach (Screen s in ScreenList())
+                if (string.Equals(s.DeviceName, _monitor, StringComparison.OrdinalIgnoreCase)) return s;
+            return null;
+        }
+
+        // 配置里指定的显示器不在了（拔掉 / 换了接口号）就回退自动，别让 Dock 消失
+        private void NormalizeMonitor()
+        {
+            if (_monitor == "auto" || _monitor == "all") return;
+            if (FindMonitor() == null)
+            {
+                Log.Write("monitor " + _monitor + " 找不到，回退 auto（共 " + ScreenList().Count + " 块屏）");
+                _monitor = "auto";
+            }
+        }
+
         private void UpdateWorkArea()
         {
             try
             {
-                Rectangle vs = SystemInformation.VirtualScreen;
-                int cx = Left + Width / 2;
-                int cy = Top + Height / 2;
-                cx = Math.Max(vs.Left + 1, Math.Min(vs.Right - 1, cx));
-                cy = Math.Max(vs.Top + 1, Math.Min(vs.Bottom - 1, cy));
-                Screen sc = Screen.FromPoint(new Point(cx, cy));
-                Rectangle wa = sc.WorkingArea;
-                // 任务栏被藏起来、但 explorer 还没把工作区让出来时，直接按屏幕边界贴，
-                // 免得 Dock 悬在任务栏上沿那条空档里。任务栏一出现，工作区缩小，Dock 自动吸回它上沿。
-                if (TaskbarCtl.Hidden && (wa.Width < sc.Bounds.Width || wa.Height < sc.Bounds.Height))
-                    wa = sc.Bounds;
-                _workArea = wa;
+                List<Screen> list = ScreenList();
+                if (list.Count == 0)
+                {
+                    _workArea = Screen.PrimaryScreen.WorkingArea;
+                    return;
+                }
+
+                // all：把所有屏的可用区拼成一整块，Dock 在这一整块的中间居中
+                if (_monitor == "all")
+                {
+                    Rectangle u = MonitorArea(list[0]);
+                    for (int i = 1; i < list.Count; i++) u = Rectangle.Union(u, MonitorArea(list[i]));
+                    if (_edge == DockEdge.Left || _edge == DockEdge.Right)
+                    {
+                        // 竖边贴边时「整体居中」只有高度有意义：取最左/最右那块屏的高度定中心，
+                        // 否则两块屏高度不一样时，Dock 会落在两块屏的夹角里，哪块都不挨着
+                        Screen edgeScr = list[0];
+                        for (int i = 1; i < list.Count; i++)
+                        {
+                            if (_edge == DockEdge.Left ? list[i].Bounds.Left < edgeScr.Bounds.Left
+                                                       : list[i].Bounds.Right > edgeScr.Bounds.Right)
+                                edgeScr = list[i];
+                        }
+                        Rectangle e = MonitorArea(edgeScr);
+                        u = new Rectangle(u.Left, e.Top, u.Width, e.Height);
+                    }
+                    _workArea = u;
+                    return;
+                }
+
+                Screen chosen = FindMonitor();
+                if (chosen == null && _monitor == "auto" && _workArea.Width > 0 && _workArea.Height > 0)
+                {
+                    // auto：跟着快捷栏当前所在的那块屏走（拖到副屏就留在副屏）。
+                    // 首启还没有位置时进不来这里，直接落到主屏，避免落在副屏上找不到。
+                    Rectangle vs = SystemInformation.VirtualScreen;
+                    int cx = Left + Width / 2;
+                    int cy = Top + Height / 2;
+                    cx = Math.Max(vs.Left + 1, Math.Min(vs.Right - 1, cx));
+                    cy = Math.Max(vs.Top + 1, Math.Min(vs.Bottom - 1, cy));
+                    chosen = Screen.FromPoint(new Point(cx, cy));
+                }
+                if (chosen == null) chosen = Screen.PrimaryScreen;
+                _workArea = MonitorArea(chosen);
             }
             catch
             {
@@ -3871,6 +3980,7 @@ namespace MyDock
 
         private void OnDisplayChanged(object sender, EventArgs e)
         {
+            NormalizeMonitor();
             UpdateWorkArea();
             ApplyLayout(null);
             ApplyPosition();

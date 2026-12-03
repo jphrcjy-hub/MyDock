@@ -643,7 +643,10 @@ namespace MyDock
         private readonly Label _lblAlphaVal;
         private readonly FlatCheck _ckGlass;
         private readonly Card _cardLook;
+        private readonly Card _cardMon;
         private readonly Card _cardItems;
+        private readonly Select _cbMon;
+        private readonly List<string> _monKeys = new List<string>();
         private readonly Card _cardUpd;
         private readonly FlatBtn _btnCheck;
         private readonly FlatBtn _btnApply;
@@ -706,7 +709,20 @@ namespace MyDock
         public string DesktopDir { get { return _desktop; } }
         public List<string> ItemPaths { get { return _paths; } }
 
-        public SettingsForm(string desktopDir, string itemsDir, int iconSize, int bgMode, int barPct, int gap, List<string> itemPaths, bool autoStart, Func<int, int, int, int> maxBarPct, int alphaPct, bool hideTaskbar, bool noHide, bool autoUpdate, RelInfo known)
+        // 显示器选择：auto / all / 具体的设备名
+        public string Monitor
+        {
+            get
+            {
+                if (_cbMon == null) return "auto";
+                int i = _cbMon.SelectedIndex;
+                if (i <= 0) return "auto";
+                if (i >= _monKeys.Count + 1) return "all";
+                return _monKeys[i - 1];
+            }
+        }
+
+        public SettingsForm(string desktopDir, string itemsDir, int iconSize, int bgMode, int barPct, int gap, List<string> itemPaths, bool autoStart, Func<int, int, int, int> maxBarPct, int alphaPct, bool hideTaskbar, bool noHide, string monitor, bool autoUpdate, RelInfo known)
         {
             _desktop = desktopDir;
             _items = itemsDir;
@@ -720,7 +736,7 @@ namespace MyDock
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(760, 736);
+            ClientSize = new Size(760, 836);
             Font = new Font("Microsoft YaHei UI", 9f);
             // 不全程置顶：只在弹出时激活到最前，点到别的窗口就正常让位
             TopMost = false;
@@ -890,9 +906,53 @@ namespace MyDock
             _cardLook.Controls.Add(_ckGlass);
             SyncAlphaUi();
 
-            // ---------------------------------------------------------- 卡片二：图标清单
+            // ---------------------------------------------------------- 卡片二：显示器
+            _cardMon = new Card();
+            _cardMon.Bounds = new Rectangle(20, 240, 720, 84);
+            Controls.Add(_cardMon);
+
+            _cardMon.Controls.Add(MakeLabel("显示器", 24, 14, 64));
+
+            _cbMon = new Select();
+            _cbMon.Bounds = new Rectangle(92, 10, 306, 32);
+
+            // 编号规则和 DockApp.ScreenList() 保持一致：1 号是主显示器，其余按从左到右排
+            Screen prim = Screen.PrimaryScreen;
+            List<Screen> list = new List<Screen>();
+            if (prim != null) list.Add(prim);
+            List<Screen> rest = new List<Screen>();
+            foreach (Screen s in Screen.AllScreens)
+                if (prim == null || s.DeviceName != prim.DeviceName) rest.Add(s);
+            rest.Sort(delegate(Screen a, Screen b)
+            {
+                if (a.Bounds.Left != b.Bounds.Left) return a.Bounds.Left - b.Bounds.Left;
+                return a.Bounds.Top - b.Bounds.Top;
+            });
+            list.AddRange(rest);
+
+            _cbMon.Items.Add("自动（跟随快捷栏所在屏）");
+            int selIdx = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                Screen s = list[i];
+                bool p = prim != null && s.DeviceName == prim.DeviceName;
+                _monKeys.Add(s.DeviceName);
+                _cbMon.Items.Add((i + 1) + " · " + (p ? "主显示器" : "扩展") + " · " + s.Bounds.Width + "×" + s.Bounds.Height);
+                if (monitor != null && string.Equals(monitor, s.DeviceName, StringComparison.OrdinalIgnoreCase)) selIdx = i + 1;
+            }
+            _cbMon.Items.Add("全部显示器（整体居中）");
+            if (monitor != null && string.Equals(monitor, "all", StringComparison.OrdinalIgnoreCase)) selIdx = list.Count + 1;
+            _cbMon.SelectedIndex = selIdx < _cbMon.Items.Count ? selIdx : 0;
+            _cbMon.SelectedIndexChanged += delegate { RaiseChanged(); };
+            _cardMon.Controls.Add(_cbMon);
+
+            Label monHint = MakeLabel("选中某块屏 = 在该屏居中；「全部」= 多屏拼成一整块后整体居中", 92, 48, 600);
+            monHint.Tag = "muted";
+            _cardMon.Controls.Add(monHint);
+
+            // ---------------------------------------------------------- 卡片三：图标清单
             _cardItems = new Card();
-            _cardItems.Bounds = new Rectangle(20, 240, 720, 266);
+            _cardItems.Bounds = new Rectangle(20, 336, 720, 266);
             Controls.Add(_cardItems);
 
             Label pathLabel = MakeLabel("桌面目录", 20, 22, 64);
@@ -1044,9 +1104,9 @@ namespace MyDock
             down.Click += delegate { MoveSelected(1); };
             _cardItems.Controls.Add(down);
 
-            // ---------------------------------------------------------- 卡片三：版本与更新
+            // ---------------------------------------------------------- 卡片四：版本与更新
             _cardUpd = new Card();
-            _cardUpd.Bounds = new Rectangle(20, 514, 720, 104);
+            _cardUpd.Bounds = new Rectangle(20, 614, 720, 104);
             Controls.Add(_cardUpd);
 
             _cardUpd.Controls.Add(MakeLabel("当前版本", 24, 16, 64));
@@ -1099,34 +1159,34 @@ namespace MyDock
             // ---------------------------------------------------------- 底部
             _ckAuto = new FlatCheck();
             _ckAuto.Text = "开机自动启动";
-            _ckAuto.Bounds = new Rectangle(24, 630, 150, 26);
+            _ckAuto.Bounds = new Rectangle(24, 730, 150, 26);
             _ckAuto.Checked = autoStart;
             Controls.Add(_ckAuto);
 
             // 隐藏系统任务栏：把屏幕底边整条让给快捷栏，并把工作区撑满
             _ckHide = new FlatCheck();
             _ckHide.Text = "隐藏系统任务栏";
-            _ckHide.Bounds = new Rectangle(186, 630, 176, 26);
+            _ckHide.Bounds = new Rectangle(186, 730, 176, 26);
             _ckHide.Checked = hideTaskbar;
             Controls.Add(_ckHide);
 
             // 取消自动隐藏：快捷栏常驻，不再跟着鼠标滑进滑出
             _ckNoHide = new FlatCheck();
             _ckNoHide.Text = "取消自动隐藏（常驻）";
-            _ckNoHide.Bounds = new Rectangle(374, 630, 236, 26);
+            _ckNoHide.Bounds = new Rectangle(374, 730, 236, 26);
             _ckNoHide.Checked = noHide;
             Controls.Add(_ckNoHide);
 
             FlatBtn cancel = new FlatBtn();
             cancel.Text = "取消";
-            cancel.Bounds = new Rectangle(540, 690, 96, 34);
+            cancel.Bounds = new Rectangle(540, 790, 96, 34);
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             Controls.Add(cancel);
 
             FlatBtn ok = new FlatBtn();
             ok.Text = "确定";
             ok.Accent = true;
-            ok.Bounds = new Rectangle(646, 690, 96, 34);
+            ok.Bounds = new Rectangle(646, 790, 96, 34);
             ok.Click += delegate { DialogResult = DialogResult.OK; Close(); };
             Controls.Add(ok);
 

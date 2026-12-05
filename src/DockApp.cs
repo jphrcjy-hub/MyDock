@@ -677,6 +677,28 @@ namespace MyDock
                         }
                         if (n > 0)
                             avg = Color.FromArgb((int)(r / n), (int)(g / n), (int)(b / n));
+
+                        // 底色优先取四个角：圆盘边缘那半圈是“底色和 tint 混合”出来的，
+                        // 用全图平均色（豆包这种头像占大半的会算出灰）会在圆边上留一圈脏灰；
+                        // 取角上的底色，边缘就直接融进图标自己的底色里
+                        int blk = w / 8; if (blk < 6) blk = 6;
+                        long cr = 0, cg = 0, cb = 0; int cn = 0;
+                        int[] xs2 = { 0, w - blk };
+                        int[] ys2 = { 0, h - blk };
+                        foreach (int y0 in ys2)
+                            foreach (int x0 in xs2)
+                                for (int y = y0; y < y0 + blk; y++)
+                                {
+                                    int row2 = y * stride;
+                                    for (int x = x0; x < x0 + blk; x++)
+                                    {
+                                        int i2 = row2 + x * 4;
+                                        if (buf[i2 + 3] < 210) continue;
+                                        cb += buf[i2]; cg += buf[i2 + 1]; cr += buf[i2 + 2]; cn++;
+                                    }
+                                }
+                        if (cn >= blk * blk * 3)
+                            avg = Color.FromArgb((int)(cr / cn), (int)(cg / cn), (int)(cb / cn));
                     }
                     finally { bmp.UnlockBits(bd); }
                 }
@@ -841,6 +863,11 @@ namespace MyDock
             // 而不是从旧起点重来，否则会看到图标往回弹一下
             _mvX0 = SX + dx;
             _mvY0 = SY + dy;
+            // 立刻把位移落到 SX/SY 上：换位是 LayoutRects 当场改掉 R 的，
+            // 如果只记 _mvX0 等下一帧 AnimStep 再算，中间这一帧会先按新槽位画出来（闪一下），
+            // 再弹回旧位置开始滑 —— 就是“先跳到目标再回去做动画”的观感
+            SX = _mvX0;
+            SY = _mvY0;
             _mvStart = Environment.TickCount;
         }
 
@@ -1687,6 +1714,18 @@ namespace MyDock
         private bool _menuOpen;
         private bool _dragOver;
         private int _leaveMs;
+        private int _hoverMs = 500;      // 白条出来后还要再停多少毫秒才展开（设置里可调，0 = 立刻）
+        private int _hoverAcc;           // 这次已经在白条上停了多久
+        private string _zMode = "auto";  // 窗口层级：auto=呼出置顶/收起归壁纸层，top=始终置顶，bottom=常驻普通窗口之下
+        private string _hotkey = "Ctrl+Alt+D";  // 全局快捷键：全屏/置底时也能把快捷栏叫出来（空 = 不启用）
+        private bool _hkOk;              // RegisterHotKey 是否注册成功（失败就退回轮询）
+        private uint _hkMods, _hkVk;     // 当前热键的修饰键位与主键
+        private bool _pinned;            // 热键叫出来的展开状态：鼠标离开一会儿才收
+        private int _pinLeave;           // 已离开面板多久
+        private bool _coverMax;          // 前台是一个铺满/最大化的窗口：这时候贴边只先出白条，防误触
+        private int _stillMs;            // 光标已经静止多久：铺满窗口时要「停住不动」才算数
+        private Point _lastPt;
+        private const int COVER_HOLD = 260;   // 铺满窗口时：先在边上静止这么久才给白条
 
         // 白条有自己的一套显示/隐藏动画，和图标面板互不干扰
         private float _tb = 1f;
@@ -1701,6 +1740,7 @@ namespace MyDock
         private DateTime _graceUntil = DateTime.MinValue;
         private bool _fsLoose = true;   // true=任何铺满屏幕的窗口（含最大化）都不呼出；false=只拦独占全屏
         private bool _wasWant = true;
+        private bool _wasBar = true;
         private bool _needLower;
         private int _forceUntil;      // Ctrl+Alt+D 强制呼出的有效期
         private bool _fkDown;
@@ -1793,6 +1833,7 @@ namespace MyDock
 
             BuildMenu();
             LoadSettings();
+            ApplyHotkey();          // ini 读完了才知道用户设的是哪个快捷键
             if (!_hideTaskbar) TaskbarCtl.RepairLeftover();   // 上次被强杀留下的 auto-hide 善后
             NormalizeMonitor();
             UpdateWorkArea();
@@ -1962,6 +2003,13 @@ namespace MyDock
             if (_menu != null && _menu.Visible) return;
             try
             {
+                // 「始终置顶」：不找壁纸层，直接钉在最上层
+                if (_zMode == "top")
+                {
+                    SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    return;
+                }
+
                 // z 序：找到最上层的那块桌面/壁纸层（Progman / WorkerW），把自己插在它上面。
                 // 这样快捷栏只浮在壁纸之上，任何普通窗口都在它前面——不会挡住别人的窗口。
                 IntPtr anchor = IntPtr.Zero;
@@ -1986,16 +2034,27 @@ namespace MyDock
         private void RaiseForShow()
         {
             if (_menu != null && _menu.Visible) return;
-            try { SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+            try
+            {
+                // 「置底」：呼出也不抢到前面，始终待在普通窗口后面
+                if (_zMode == "bottom")
+                {
+                    SetWindowPos(Handle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    AssertTopMost();
+                    return;
+                }
+                SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
             catch { }
         }
 
-        /// <summary>收起后降回壁纸层：不挡住任何窗口。</summary>
+        /// <summary>收起后降回壁纸层：不挡住任何窗口。「始终置顶」时不降。</summary>
         private void LowerWhenHidden()
         {
             if (_menu != null && _menu.Visible) return;
             try
             {
+                if (_zMode == "top") { AssertTopMost(); return; }
                 SetWindowPos(Handle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 AssertTopMost();
             }
@@ -2019,6 +2078,11 @@ namespace MyDock
                 OnTick(null, EventArgs.Empty);
                 _statWorkSum += (_clock.ElapsedTicks - w0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                 _statWorkN++;
+                return;
+            }
+            if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_ID)
+            {
+                SummonByHotkey();
                 return;
             }
             if (m.Msg == WM_MOUSEACTIVATE)
@@ -2476,73 +2540,110 @@ namespace MyDock
             return pct;
         }
 
+        private SettingsForm _settings;   // 非模态：设置窗开着的时候，快捷栏照样能点、能用
+        private bool _quitting;            // 正在退出：设置窗跟着关，但不再提交/回滚
+
         private void ShowSettings()
         {
+            // 已经开着就把窗口提到前面，别再开第二个
+            if (_settings != null)
+            {
+                try { _settings.Activate(); } catch { }
+                return;
+            }
+
             bool oldMenu = _menuOpen;
             _menuOpen = true;
             int oldSize = _iconSize, oldBg = _bgStyle, oldBar = _barPct, oldGap = _gap, oldAlpha = _alphaPct;
-            bool oldHide = _hideTaskbar, oldNoHide = _noHide;
+            bool oldHide = _hideTaskbar, oldNoHide = _noHide, oldMaxHk = _maxHotkey;
+            int oldHover = _hoverMs;
+            string oldZ = _zMode;
+            string oldKey = _hotkey;
             bool pending = false;
             string oldMon = _monitor;
             double oldRatio = _ratio;
             string oldDesk = _desktopDir;
             try
             {
-                using (SettingsForm f = new SettingsForm(_desktopDir, _itemsDir, _iconSize, _bgStyle, _barPct, _gap, CollectItemFiles(), IsAutoStart(),
-                        delegate(int count, int icon, int gap) { return MaxBarPct(count, icon, gap); }, _alphaPct, _hideTaskbar, _noHide, _monitor, _autoUpdate, _updInfo))
+                SettingsForm f = new SettingsForm(_desktopDir, _itemsDir, _iconSize, _bgStyle, _barPct, _gap, CollectItemFiles(), IsAutoStart(),
+                        delegate(int count, int icon, int gap) { return MaxBarPct(count, icon, gap); }, _alphaPct, _hideTaskbar, _noHide, _monitor, _autoUpdate, _updInfo,
+                        _hoverMs, _zMode, _hotkey, _maxHotkey);
+                _settings = f;
+                f.Changed += delegate { QueuePreview(f); };
+
+                // 把「当前设置窗里的值」落成正式配置：确定和「应用」共用这一段
+                Action commit = delegate
                 {
-                    f.Changed += delegate { QueuePreview(f); };
-                    // 设置窗打开期间自己先不置顶，不然顶在最上面会把设置窗压住；关掉后恢复
-                    TopMost = false;
-                    DialogResult r;
-                    try { r = f.ShowDialog(); }
-                    finally
+                    _iconSize = f.IconSize;
+                    _bgStyle = f.BgStyle;
+                    _macStyle = false;
+                    _barPct = f.BarPct;
+                    _alphaPct = f.AlphaPct;
+                    _gap = f.Gap;
+                    _desktopDir = f.DesktopDir;
+                    _hideTaskbar = f.HideTaskbar;
+                    _noHide = f.NoHide;
+                    _maxHotkey = f.MaxHotkey;
+                    _hoverMs = f.HoverMs;
+                    _zMode = f.ZMode;
+                    string newKey = f.Hotkey;
+                    if (!string.Equals(newKey, _hotkey, StringComparison.OrdinalIgnoreCase))
                     {
-                        // 平时 Dock 不是常驻置顶：只有升起时才浮到最上层，收起要降回壁纸层
-                        if (_wantShow) RaiseForShow(); else LowerWhenHidden();
+                        _hotkey = newKey;
+                        ApplyHotkey();
                     }
-                    if (_pvTimer != null) _pvTimer.Stop();
-                    _pvOn = false;
-                    if (r == DialogResult.OK)
+                    string newMon = f.Monitor;
+                    if (newMon != _monitor) { _monitor = newMon; _ratio = 0.5; }   // 换屏后重新居中
+                    NormalizeMonitor();
+                    _autoUpdate = f.AutoUpdate;
+                    pending = f.UpdatePending;
+                    try
                     {
-                        _iconSize = f.IconSize;
-                        _bgStyle = f.BgStyle;
-                        _macStyle = (_bgStyle == 3);
-                        _barPct = f.BarPct;
-                        _alphaPct = f.AlphaPct;
-                        _gap = f.Gap;
-                        _desktopDir = f.DesktopDir;
-                        _hideTaskbar = f.HideTaskbar;
-                        _noHide = f.NoHide;
-                        string newMon = f.Monitor;
-                        if (newMon != _monitor) { _monitor = newMon; _ratio = 0.5; }   // 换屏后重新居中
-                        NormalizeMonitor();
-                        _autoUpdate = f.AutoUpdate;
-                        pending = f.UpdatePending;
-                        try
-                        {
-                            if (_hideTaskbar && !TaskbarCtl.Hidden) TaskbarCtl.Hide();
-                            else if (!_hideTaskbar && TaskbarCtl.Hidden) TaskbarCtl.Restore();
-                        }
-                        catch { }
-                        UpdateWorkArea();
-                        if (f.AutoStart != IsAutoStart()) SetAutoStart(f.AutoStart);
-                        CommitItems(f.ItemPaths);
-                        SaveSettings();
-                        ApplyLook();
-                        Reload();
+                        if (_hideTaskbar && !TaskbarCtl.Hidden) TaskbarCtl.Hide();
+                        else if (!_hideTaskbar && TaskbarCtl.Hidden) TaskbarCtl.Restore();
                     }
+                    catch { }
+                    UpdateWorkArea();
+                    if (f.AutoStart != IsAutoStart()) SetAutoStart(f.AutoStart);
+                    CommitItems(f.ItemPaths);
+                    SaveSettings();
+                    ApplyLook();
+                    Reload();
+                };
+
+                // 「应用」：保存并立刻生效，窗口继续开着；应用过的值顺势成为「取消」的新基线
+                f.ApplyNow += delegate
+                {
+                    commit();
+                    oldSize = _iconSize; oldBg = _bgStyle; oldBar = _barPct; oldGap = _gap; oldAlpha = _alphaPct;
+                    oldHide = _hideTaskbar; oldNoHide = _noHide; oldMaxHk = _maxHotkey; oldHover = _hoverMs; oldZ = _zMode;
+                    oldKey = _hotkey; oldMon = _monitor; oldRatio = _ratio; oldDesk = _desktopDir;
+                    Log.Write("settings apply");
+                };
+
+                // 关窗统一走这里：确定 = 提交，其余（取消 / × / Esc）= 回滚
+                f.FormClosed += delegate
+                {
+                    if (_quitting) { _settings = null; try { f.Dispose(); } catch { } return; }
+                    bool ok;
+                    try { ok = (f.DialogResult == DialogResult.OK); }
+                    catch { ok = false; }
+                    if (ok) commit();
                     else
                     {
                         _iconSize = oldSize;
                         _bgStyle = oldBg;
-                        _macStyle = (_bgStyle == 3);
+                        _macStyle = false;
                         _barPct = oldBar;
                         _alphaPct = oldAlpha;
                         _gap = oldGap;
                         _desktopDir = oldDesk;
                         _hideTaskbar = oldHide;
                         _noHide = oldNoHide;
+                        _maxHotkey = oldMaxHk;
+                        _hoverMs = oldHover;
+                        _zMode = oldZ;
+                        _hotkey = oldKey;
                         _monitor = oldMon;
                         _ratio = oldRatio;
                         try
@@ -2555,29 +2656,40 @@ namespace MyDock
                         ApplyLook();
                         Reload();
                     }
+
+                    _pvOn = false;
+                    if (_pvTimer != null) _pvTimer.Stop();
+                    _settings = null;
+                    _menuOpen = oldMenu;
                     _t = 1f;
                     _wantShow = true;
                     _leaveMs = 0; _barLeaveMs = 0; _wantBar = true;
                     ApplyPosition();
-                }
+                    // 平时 Dock 不是常驻置顶：只有升起时才浮到最上层，收起要降回壁纸层
+                    if (_wantShow) RaiseForShow(); else LowerWhenHidden();
+                    try { f.Dispose(); } catch { }
+
+                    // 新版本已下载好并交给替换脚本：正常退出（Dispose 里会把系统任务栏放回来），
+                    // 由脚本等本进程结束后改名替换并重新拉起
+                    if (pending)
+                    {
+                        Log.Write("update: 退出进程，交给替换脚本");
+                        Close();
+                    }
+                };
+
+                // 设置窗开着期间自己先不置顶，不然顶在最上面会把设置窗压住；关掉后恢复
+                TopMost = false;
+                // 用 Show()（非模态）而不是 ShowDialog()：模态会把快捷栏变成「不可用窗口」，
+                // 点它就只剩一声「叮」，整条栏看着像卡死了
+                f.Show();
+                try { f.Activate(); } catch { }
             }
             catch (Exception ex)
             {
                 Log.Write("settings err: " + ex);
-            }
-            finally
-            {
+                _settings = null;
                 _menuOpen = oldMenu;
-                _wantShow = true;
-                _leaveMs = 0; _barLeaveMs = 0; _wantBar = true;
-                ApplyPosition();
-                // 新版本已下载好并交给替换脚本：正常退出（Dispose 里会把系统任务栏放回来），
-                // 由脚本等本进程结束后改名替换并重新拉起
-                if (pending)
-                {
-                    Log.Write("update: 退出进程，交给替换脚本");
-                    Close();
-                }
             }
         }
 
@@ -2626,7 +2738,7 @@ namespace MyDock
             }
             _iconSize = _pvSize;
             _bgStyle = _pvBg;
-            _macStyle = (_bgStyle == 3);
+            _macStyle = false;
             _barPct = _pvBar;
             _alphaPct = _pvAlpha;
             _gap = _pvGap;
@@ -2899,9 +3011,28 @@ namespace MyDock
                     }
                     else if (k == "hidetaskbar") _hideTaskbar = (v == "1");
                     else if (k == "nohide") _noHide = (v == "1");
+                    else if (k == "maxhk") _maxHotkey = (v == "1");
+                    else if (k == "hover")
+                    {
+                        int n;
+                        if (int.TryParse(v, out n))
+                        {
+                            if (n < 0) n = 0;
+                            if (n > 3000) n = 3000;
+                            _hoverMs = n;
+                        }
+                    }
+                    else if (k == "zmode")
+                    {
+                        // auto（呼出置顶、收起归壁纸层） / top（始终置顶） / bottom（始终在普通窗口之下）
+                        if (string.Equals(v, "top", StringComparison.OrdinalIgnoreCase)) _zMode = "top";
+                        else if (string.Equals(v, "bottom", StringComparison.OrdinalIgnoreCase)) _zMode = "bottom";
+                        else _zMode = "auto";
+                    }
+                    else if (k == "hotkey") _hotkey = v.Trim();
                     else if (k == "update") _autoUpdate = (v == "1");
                     else if (k == "clock") _clockOn = (v == "1");
-                    else if (k == "style") _macStyle = string.Equals(v, "mac", StringComparison.OrdinalIgnoreCase) || v == "1";
+                    else if (k == "style") _macStyle = false;   // iOS/macOS 模板已删，旧键直接忽略
                     else if (k == "lpad") _lpadOn = (v == "1");
                     else if (k == "fs") _fsLoose = (v == "1");
                 }
@@ -2909,9 +3040,10 @@ namespace MyDock
             catch { }
             if (_edge == DockEdge.None) _edge = DockEdge.Bottom;
 
-            // macOS 现在是第四个背景主题（bgstyle=3）；老的 style=mac 键继续兼容
-            if (_bgStyle == 3) _macStyle = true;
-            if (_macStyle) { _bgStyle = 3; if (_alphaPct > 100) _alphaPct = 100; }
+            // iOS / macOS 那套模板已删（改天重做）：老配置里遗留的 bgstyle=3、style=mac
+            // 一律回落到「白色」经典模板，不再有任何毛玻璃浮板 / 圆角外壳 / 倒影
+            if (_bgStyle < 0 || _bgStyle > 2) _bgStyle = 1;
+            _macStyle = false;
         }
 
         private void SaveSettings()
@@ -2933,6 +3065,10 @@ namespace MyDock
                     "alpha=" + _alphaPct + "\r\n" +
                     "hidetaskbar=" + (_hideTaskbar ? 1 : 0) + "\r\n" +
                     "nohide=" + (_noHide ? 1 : 0) + "\r\n" +
+                    "maxhk=" + (_maxHotkey ? 1 : 0) + "\r\n" +
+                    "hover=" + _hoverMs + "\r\n" +
+                    "zmode=" + _zMode + "\r\n" +
+                    "hotkey=" + (_hotkey == null ? "" : _hotkey) + "\r\n" +
                     "update=" + (_autoUpdate ? 1 : 0) + "\r\n" +
                     "clock=" + (_clockOn ? 1 : 0) + "\r\n" +
                     "style=" + (_macStyle ? "mac" : "classic") + "\r\n" +
@@ -3453,6 +3589,41 @@ namespace MyDock
         private static extern int GetWindowThreadProcessId(IntPtr hWnd, out int lpdwProcessId);
         [DllImport("shell32.dll")]
         private static extern int SHQueryUserNotificationState(out int state);
+        [DllImport("user32.dll")]
+        private static extern bool IsZoomed(IntPtr hWnd);
+
+        // 前台是不是一个「铺满屏幕 / 最大化的窗口」。
+        // 跟全屏锁定不是一回事：这里只管防误触——有窗口占着屏幕时，贴边先只出白条，
+        // 必须把鼠标移到白条上停够时间才展开图标排，免得想点窗口边缘的内容时被弹出来。
+        private bool IsCoveringWindow()
+        {
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero || fg == Handle) return false;
+
+                int pid = 0;
+                GetWindowThreadProcessId(fg, out pid);
+                if (pid == Process.GetCurrentProcess().Id) return false;
+
+                string cls = WindowClass(fg);
+                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" ||
+                    cls == "Shell_SecondaryTrayWnd") return false;
+
+                if (IsZoomed(fg)) return true;      // 系统级的「最大化」最准，带任务栏也算
+
+                RECT r = new RECT();
+                if (!GetWindowRect(fg, out r)) return false;
+                int w = r.Right - r.Left, h = r.Bottom - r.Top;
+                if (w < 300 || h < 300) return false;
+
+                Screen sc = Screen.FromPoint(new Point((r.Left + r.Right) / 2, (r.Top + r.Bottom) / 2));
+                Rectangle b = sc.Bounds;
+                // 宽度几乎铺满、面积也已占八成：当成「窗口占满屏幕」（无边框全屏、贴边最大化都算）
+                return w >= b.Width * 0.94 && (double)w * h >= (double)b.Width * b.Height * 0.80;
+            }
+            catch { return false; }
+        }
 
         private bool IsFullscreenAppActive()
         {
@@ -3498,21 +3669,116 @@ namespace MyDock
             catch { return false; }
         }
 
+        // 把 "Ctrl+Alt+D" 拆成 RegisterHotKey 用的修饰键位和虚拟键码
+        private static bool ParseHotkey(string s, out uint mods, out uint vk)
+        {
+            mods = 0; vk = 0;
+            if (string.IsNullOrEmpty(s)) return false;
+            string[] parts = s.Split('+');
+            foreach (string raw in parts)
+            {
+                string p = raw.Trim();
+                if (p.Length == 0) continue;
+                if (string.Equals(p, "Ctrl", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(p, "Control", StringComparison.OrdinalIgnoreCase)) mods |= 0x0002;
+                else if (string.Equals(p, "Alt", StringComparison.OrdinalIgnoreCase)) mods |= 0x0001;
+                else if (string.Equals(p, "Shift", StringComparison.OrdinalIgnoreCase)) mods |= 0x0004;
+                else if (string.Equals(p, "Win", StringComparison.OrdinalIgnoreCase)) mods |= 0x0008;
+                else vk = VkOf(p);
+            }
+            return vk != 0;
+        }
+
+        private static uint VkOf(string p)
+        {
+            if (p.Length == 1)
+            {
+                char c = char.ToUpperInvariant(p[0]);
+                if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return (uint)c;
+            }
+            try
+            {
+                Keys k;
+                if (Enum.TryParse<Keys>(p, true, out k) && k != Keys.None) return (uint)k;
+            }
+            catch { }
+            return 0;
+        }
+
+        // 注册（或重注册）热键。注册失败也不影响功能：PollForceHotkey 会用 GetAsyncKeyState 轮询兜底
+        private void ApplyHotkey()
+        {
+            uint m = 0, k = 0;
+            bool want = ParseHotkey(_hotkey, out m, out k);
+            try { if (Handle != IntPtr.Zero) UnregisterHotKey(Handle, HOTKEY_ID); } catch { }
+            _hkOk = false;
+            _hkMods = m; _hkVk = k;
+            if (want && Handle != IntPtr.Zero)
+            {
+                try { _hkOk = RegisterHotKey(Handle, HOTKEY_ID, m | 0x4000, k); }
+                catch { _hkOk = false; }
+            }
+            Log.Write("hotkey=" + (_hotkey == null ? "" : _hotkey) + " ok=" + _hkOk);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ApplyHotkey();
+        }
+
+        // 快捷键叫出来：无视全屏锁定直接展开，并且置顶（置底档也先浮上来，不然按了等于没按）
+        private void SummonByHotkey()
+        {
+            try
+            {
+                if (_wantShow && _t > 0.9f)
+                {
+                    // 已经展开了：再按一次收起
+                    _pinned = false; _pinLeave = 0;
+                    _wantShow = false; _wantBar = false;
+                    Log.Write("hotkey collapse");
+                    return;
+                }
+                _pinned = true;
+                _pinLeave = 0;
+                _hoverAcc = _hoverMs;      // 立刻展开，不再等悬停延迟
+                _wantShow = true;
+                _wantBar = true;
+                _leaveMs = 0; _barLeaveMs = 0;
+                _forceUntil = Environment.TickCount + 8000;
+                _lastFsCheck = 0;
+                if (!Visible) Visible = true;
+                RaiseForShow();
+                Log.Write("hotkey summon");
+            }
+            catch { }
+        }
+
         // 全屏时唯一的逃生口：Ctrl+Alt+D 把栏临时叫出来 8 秒（够点设置、关功能）
         private void PollForceHotkey()
         {
             try
             {
+                if (_hkVk == 0) return;       // 没设快捷键
                 bool ck = (GetAsyncKeyState(0x11) & 0x8000) != 0;   // Ctrl
                 bool ak = (GetAsyncKeyState(0x12) & 0x8000) != 0;   // Alt
-                bool dk = (GetAsyncKeyState(0x44) & 0x8000) != 0;   // D
-                bool hit = ck && ak && dk;
+                bool sk = (GetAsyncKeyState(0x10) & 0x8000) != 0;   // Shift
+                bool wk = ((GetAsyncKeyState(0x5B) | GetAsyncKeyState(0x5C)) & 0x8000) != 0;   // Win
+                bool dk = (GetAsyncKeyState((int)_hkVk) & 0x8000) != 0;
+                bool hit = dk
+                    && ck == ((_hkMods & 0x0002) != 0)
+                    && ak == ((_hkMods & 0x0001) != 0)
+                    && sk == ((_hkMods & 0x0004) != 0)
+                    && wk == ((_hkMods & 0x0008) != 0);
                 if (hit && !_fkDown)
                 {
                     _fkDown = true;
-                    _forceUntil = Environment.TickCount + 8000;
-                    _lastFsCheck = 0;       // 让下一轮立刻重算，马上把它请出来
-                    Log.Write("force show 8s");
+                    if (_hkOk)
+                    {
+                        // 注册成功时 WM_HOTKEY 已经处理过了，这里不重复触发
+                    }
+                    else SummonByHotkey();
                 }
                 else if (!hit) _fkDown = false;
             }
@@ -3540,7 +3806,10 @@ namespace MyDock
                     bool fs = IsFullscreenAppActive();
                     bool forced = Environment.TickCount < _forceUntil;
                     _fsLock = fs;
-                    bool hide = fs && !forced && !_floating;
+                    bool cover = IsCoveringWindow();
+                    if (cover != _coverMax) Log.Write("cover=" + (cover ? 1 : 0));
+                    _coverMax = cover;
+                    bool hide = fs && !forced && !_floating && !_pinned;
                     if (hide == Visible)          // hide 为 true 时要 Visible=false，反之要 Visible=true
                     {
                         if (hide)
@@ -3625,6 +3894,11 @@ namespace MyDock
 
                 Point p = Cursor.Position;
 
+                // 光标静止时长：有窗口铺满屏幕时，只有「真的停在边上不动」才允许出白条/展开，
+                // 扫过屏幕边缘去点窗口内容不会再被误判成「想叫快捷栏」
+                if (Math.Abs(p.X - _lastPt.X) <= 2 && Math.Abs(p.Y - _lastPt.Y) <= 2) _stillMs += el;
+                else { _stillMs = 0; _lastPt = p; }
+
                 // 悬停高亮 + 右键穿透样式到点恢复（分层窗口没有子控件，全靠这里算）
                 UpdateHover(PointToClient(p));
 
@@ -3651,19 +3925,75 @@ namespace MyDock
                     _wantBar = true;
                     _leaveMs = 0; _barLeaveMs = 0;
                 }
+                else if (_pinned)
+                {
+                    // 快捷键叫出来的：不跟鼠标立刻收，鼠标离开面板 1.5 秒才放回去
+                    _wantShow = true;
+                    _wantBar = true;
+                    _leaveMs = 0; _barLeaveMs = 0;
+                    _hoverAcc = _hoverMs;
+                    Rectangle pb = ExpandedBounds();
+                    pb.Inflate(8, 8);
+                    if (pb.Contains(p)) _pinLeave = 0;
+                    else
+                    {
+                        _pinLeave += el;
+                        if (_pinLeave > 1500)
+                        {
+                            _pinned = false;
+                            _pinLeave = 0;
+                            _wantShow = false;
+                            _wantBar = false;
+                            Log.Write("hotkey release");
+                        }
+                    }
+                }
                 else
                 {
-                    // 白条和图标各认一块热区：碰边只出白条，再往里走才出图标
-                    bool onBar = EdgeHot().Contains(p);
+                    // 白条和图标各认一块热区：碰到边缘只出白条，在白条上停够时间才展开图标排
+                    bool onBar = BarHot().Contains(p);
+                    bool onGrip = BarGrip().Contains(p);
 
-                    Rectangle panelHit;
+                    // 严格模式（设置里勾了「窗口最大化 / 全屏时只用热键呼出」）：
+                    // 前台有任何铺满屏幕的窗口时，贴边连白条都不出，鼠标怎么蹭都不会冒出来，
+                    // 只有热键能叫（走上面的 _pinned 分支）。窗口恢复普通大小后立刻恢复正常灵敏度。
+                    if (_maxHotkey && _coverMax)
+                    {
+                        onBar = false;
+                        onGrip = false;
+                        _hoverAcc = 0;
+                        _wantShow = false;
+                        _wantBar = false;
+                        _leaveMs = 0;
+                        _barLeaveMs = 0;
+                    }
+
+                    // 收起状态不认「图标那一片」：那块区域贴着窗口内容，一碰就弹等于没防误触。
+                    // 只有展开之后才用整块面板维持显示。
+                    bool onPanel;
                     if (_t > 0.05f)
                     {
-                        panelHit = ExpandedBounds();
+                        Rectangle panelHit = ExpandedBounds();
                         panelHit.Inflate(6, 6);
+                        onPanel = panelHit.Contains(p);
                     }
-                    else panelHit = PanelHot();
-                    bool onPanel = panelHit.Contains(p);
+                    else onPanel = false;
+
+                    // 悬停计时：先让白条真的滑出来（_tb 到位），再开始攒 _hoverMs——
+                    // 这样“推一下边缘”只会看到白条，必须停住不动才会展开图标排。
+                    // 有窗口占着屏幕时只认白条本体，没窗口挡着时贴边那条热区也算。
+                    if (_t <= 0.05f)
+                    {
+                        // 铺满窗口时：贴边必须「真的停在那儿」够久才算数，扫过去想点窗口边缘不算
+                        bool trigger = _coverMax ? (onGrip && _stillMs >= COVER_HOLD) : (onBar || onGrip);
+                        if (trigger && _tb >= 0.9f)
+                        {
+                            _hoverAcc += el;
+                            if (_hoverAcc >= _hoverMs) onPanel = true;
+                        }
+                        else _hoverAcc = 0;
+                    }
+                    else if (_hoverAcc != 0) _hoverAcc = 0;
 
                     if (onPanel)
                     {
@@ -3676,8 +4006,12 @@ namespace MyDock
                         if (_leaveMs > 700) _wantShow = false;
                     }
 
-                    // 白条只听自己那块热区，图标展开的时候它默认隐身（要右键进设置时再把鼠标移到白条位置）
-                    if (onBar)
+                    // 白条：边缘带或白条本体都能让它出来并保住（移上去计时的时候不能被收掉）
+                    // 白条：边缘带或白条本体都能让它出来并保住（移上去计时的时候不能被收掉）。
+                    // 但铺满窗口时要求光标先在边上静止一小会儿，手指扫过屏幕边缘不会闪白条。
+                    bool barWant = onBar || onGrip;
+                    if (_coverMax && !_wantShow && _stillMs < COVER_HOLD) barWant = false;
+                    if (barWant)
                     {
                         _wantBar = true;
                         _barLeaveMs = 0;
@@ -3692,10 +4026,14 @@ namespace MyDock
 
                 float target = _wantShow ? 1f : 0f;
                 float barTarget = _wantBar ? 1f : 0f;
-                if (_wantShow && !_wasWant) RaiseForShow();
-                else if (!_wantShow && _wasWant) _needLower = true;
-                if (_needLower && _t <= 0.02f) { _needLower = false; LowerWhenHidden(); }
+                // 白条自己也要浮到窗口上面：有最大化窗口盖着的时候，白条沉在下面 = 看不见 = 也点不到
+                bool wasActive = _wasWant || _wasBar;
+                bool isActive = _wantShow || _wantBar;
+                if (isActive && !wasActive) RaiseForShow();
+                if (!isActive && wasActive) _needLower = true;
+                if (_needLower && _t <= 0.02f && _tb <= 0.02f) { _needLower = false; LowerWhenHidden(); }
                 _wasWant = _wantShow;
+                _wasBar = _wantBar;
 
                 bool needApply = false;
                 if (AnimateHover()) needApply = true;
@@ -3759,6 +4097,15 @@ namespace MyDock
         // ------------------------------------------------------------ 任务栏接管 / Win 键 / 时钟
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vk);
+
+        [DllImport("user32.dll")]
+        private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+        [DllImport("user32.dll")]
+        private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        // 全局热键：MOD_ALT=1 / MOD_CONTROL=2 / MOD_SHIFT=4 / MOD_WIN=8，MOD_NOREPEAT=0x4000
+        private const int HOTKEY_ID = 0x4D44;   // 'MD'
+        private const int WM_HOTKEY = 0x0312;
 
         private const int VK_LWIN = 0x5B;
 
@@ -4038,6 +4385,7 @@ namespace MyDock
         // ------------------------------------------------ 任务栏接管 / 启动台 / 右侧时钟
         private bool _hideTaskbar;      // 隐藏系统任务栏，把屏幕底边整条让给 Dock
         private bool _noHide;           // 取消自动隐藏：Dock 常驻显示，不再滑走
+        private bool _maxHotkey;        // 有窗口最大化/全屏时贴边完全不响应，只能用热键叫出来
         private bool _clockOn;          // 右侧常驻显示时间 + 外设电量
         private bool _lpadOn;           // 单按 Win 键弹启动台
         private Launchpad _lpad;
@@ -4100,6 +4448,38 @@ namespace MyDock
             return true;
         }
 
+        // 白条自己的热区：只认白条那一段（两端各放宽一点），不再整条边都算，
+        // 鼠标从屏幕底边横着划过去不会误触。法线方向从屏幕边一直包到白条外沿。
+        // 有窗口占着屏幕（最大化/全屏窗口化）时收窄到贴边 6px：只有真的推到边上才出白条。
+        private Rectangle BarHot()
+        {
+            Rectangle eb = ExpandedBounds();
+            if (_floating) return eb;
+            if (_barRect.Width <= 0 || _barRect.Height <= 0) return EdgeHot();   // 还没排版，退回整条边
+
+            int pad = 28;
+            int band = _coverMax ? 6 : (GAP_OUT + HANDLE_T + 12);
+            Rectangle b = new Rectangle(eb.X + _barRect.X, eb.Y + _barRect.Y, _barRect.Width, _barRect.Height);
+            if (_edge == DockEdge.Left)
+                return new Rectangle(eb.X - 2, b.Top - pad, band + 2, b.Height + pad * 2);
+            if (_edge == DockEdge.Right)
+                return new Rectangle(eb.Right - band, b.Top - pad, band + 2, b.Height + pad * 2);
+            if (_edge == DockEdge.Top)
+                return new Rectangle(b.Left - pad, eb.Y - 2, b.Width + pad * 2, band + 2);
+            return new Rectangle(b.Left - pad, eb.Bottom - band, b.Width + pad * 2, band + 2);
+        }
+
+        // 白条本体（含 5px 余量）：展开图标只认这里——「先出白条，停在白条上才展开」
+        private Rectangle BarGrip()
+        {
+            Rectangle eb = ExpandedBounds();
+            if (_floating) return eb;
+            if (_barRect.Width <= 0 || _barRect.Height <= 0) return BarHot();
+            Rectangle b = new Rectangle(eb.X + _barRect.X, eb.Y + _barRect.Y, _barRect.Width, _barRect.Height);
+            b.Inflate(5, 5);
+            return b;
+        }
+
         // 贴边那条窄热区：整条边都算，方便随便碰到就出白条
         private Rectangle EdgeHot()        {
             Rectangle eb = ExpandedBounds();
@@ -4120,21 +4500,6 @@ namespace MyDock
             bool live = false;
             foreach (DockItem it in _items) if (it.AnimStep()) live = true;
             return live;
-        }
-
-        // 图标热区：让开白条 + 空隙，只有瞄到图标那一段才展开图标
-        private Rectangle PanelHot()
-        {
-            Rectangle eb = ExpandedBounds();
-            if (_floating) return eb;
-            int inset = GAP_OUT + HANDLE_T + GAP_OUT;
-            Rectangle r;
-            if (_edge == DockEdge.Left) r = new Rectangle(eb.X + inset, eb.Y, eb.Width - inset, eb.Height);
-            else if (_edge == DockEdge.Right) r = new Rectangle(eb.X, eb.Y, eb.Width - inset, eb.Height);
-            else if (_edge == DockEdge.Top) r = new Rectangle(eb.X, eb.Y + inset, eb.Width, eb.Height - inset);
-            else r = new Rectangle(eb.X, eb.Y, eb.Width, eb.Height - inset);
-            r.Inflate(3, 3);
-            return r;
         }
 
         // ------------------------------------------------------------ 多显示器
@@ -4630,6 +4995,9 @@ namespace MyDock
                 try { SystemEvents.DisplaySettingsChanged -= OnDisplayChanged; } catch { }
                 try { TaskbarCtl.Restore(); } catch { }        // 退出必须把系统任务栏放回来
                 try { if (_lpad != null) _lpad.Dispose(); } catch { }
+                // 设置窗是独立窗口，快捷栏退出时要一起收掉，不然进程会留着
+                _quitting = true;
+                try { if (_settings != null) { _settings.Close(); _settings = null; } } catch { }
                 _animRun = false;
                 if (_tick != null) _tick.Dispose();
                 if (_pvTimer != null) _pvTimer.Dispose();
@@ -4808,22 +5176,67 @@ namespace MyDock
             if (src == null) return null;
 
             // 图标只带 32/48 那几档的，就别硬拉 256（拉出来是一团糊），按原生尺寸取再缩放
-            int want = NativeIcoSize(src, size);
+            // IconLocation 和 exe 自己的图标都要看一眼：有些程序（抖音就是）把托盘用的小图
+            // 单独做成一个 ico，那张 ico 里的 logo 是裁掉一截的，直接用圆盘上就缺一块
+            Bitmap raw = null;
+            float bestSpan = -1f;
+            string[] files = { iconFile, target };
+            int[] idxs = { idx, 0 };
+            for (int k = 0; k < 2; k++)
+            {
+                string f2 = files[k];
+                if (string.IsNullOrEmpty(f2) || !File.Exists(f2)) continue;
+                if (k == 1 && string.Equals(f2, iconFile, StringComparison.OrdinalIgnoreCase)) continue;
+                Bitmap rb = null;
+                try { rb = RawIcon(f2, idxs[k], size); }
+                catch { }
+                if (rb == null) continue;
+                if (raw == null) { raw = rb; bestSpan = InkSpan(rb); continue; }
+                float sp = InkSpan(rb);
+                if (sp > bestSpan + 0.02f) { raw.Dispose(); raw = rb; bestSpan = sp; }
+                else rb.Dispose();
+            }
+            if (raw == null) return null;
+
+            Image fitted = Fit(raw, size);
+            if (!ReferenceEquals(fitted, raw)) raw.Dispose();
+            if (fitted == null) return null;
+            if (Coverage(fitted) < 0.02) { fitted.Dispose(); return null; }
+            return fitted;
+        }
+
+        // 从文件里按原生尺寸取一张图（取不到就 null）
+        private static Bitmap RawIcon(string file, int idx, int size)
+        {
+            int want = NativeIcoSize(file, size);
             IntPtr[] ph = new IntPtr[1];
             IntPtr[] pid = new IntPtr[1];
-            int got = PrivateExtractIcons(src, idx, want, want, ph, pid, 1, 0);
+            int got = PrivateExtractIcons(file, idx, want, want, ph, pid, 1, 0);
             if (got <= 0 || ph[0] == IntPtr.Zero) return null;
             try
             {
-                using (Icon ic = Icon.FromHandle(ph[0]))
-                {
-                    Bitmap raw = ic.ToBitmap();
-                    Image norm = Fit(raw, size);
-                    if (Coverage(norm) < 0.02) { norm.Dispose(); return null; }
-                    return norm;
-                }
+                using (Icon ic = Icon.FromHandle(ph[0])) return ic.ToBitmap();
             }
             finally { try { DestroyIcon(ph[0]); } catch { } }
+        }
+
+        // 图标“画得满不满”：和四角色差明显的像素占了多大一块。被裁过的图这个值会明显偏小
+        private static float InkSpan(Bitmap b)
+        {
+            int w = b.Width, h = b.Height;
+            Color c = b.GetPixel(3, 3);
+            int x0 = w, y0 = h, x1 = -1, y1 = -1;
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    Color p = b.GetPixel(x, y);
+                    if (p.A < 40) continue;
+                    if (Math.Abs(p.R - c.R) + Math.Abs(p.G - c.G) + Math.Abs(p.B - c.B) <= 45) continue;
+                    if (x < x0) x0 = x; if (x > x1) x1 = x;
+                    if (y < y0) y0 = y; if (y > y1) y1 = y;
+                }
+            if (x1 < x0) return 0f;
+            return (x1 - x0 + 1) * (y1 - y0 + 1) / (float)(w * h);
         }
 
         // ---------------------------------------------------------- .url / .ico
@@ -5152,7 +5565,18 @@ namespace MyDock
                 if (inner.Width > 0 && inner.Height > 0)
                 {
                     double innerArea = inner.Width * (double)inner.Height / (src.Width * (double)src.Height);
-                    if (innerArea >= 0.20 && innerArea <= 0.86) take = inner;
+
+                    // 白/黑方片里还垫着一整块品牌色的（豆包那张天蓝圆底）：把卡的白底直接刷成这个品牌色，
+                    // 整张卡原样铺进圆盘，圆盘里就是这一整块纯色，没有任何“垫出来的一圈”。
+                    // 头像是卡里原本的比例（缩小靠取景，不靠缩图），QQ 那种脚踩到边的构图同理保留
+                    Color alt = PlateAlt(src, field);
+                    if (alt != Color.Empty)
+                        return PlateTint(src, size, field, alt, Rectangle.Empty, 0.86f);
+
+                    // 其余方片图标：整张卡原样铺进圆盘。卡的白角本来就落在圆外，
+                    // 圆盘里剩下的是卡自己的底色，就等于一整块纯色底
+                    if (innerArea >= 0.40) return Normalize(src, size, new Rectangle(0, 0, src.Width, src.Height));
+                    if (innerArea >= 0.20) take = inner;
                 }
                 else if (take.Width > 0 && take.Height > 0 &&
                          !(take.Width < src.Width * 0.92 || take.Height < src.Height * 0.92))
@@ -5168,15 +5592,223 @@ namespace MyDock
                     if (box.Width <= 0 || box.Height <= 0) box = new Rectangle(0, 0, src.Width, src.Height);
                 }
             }
-            catch { }
+            catch (Exception ex) { try { Log.Write("fit err " + ex.GetType().Name + ": " + ex.Message); } catch { } }
             return Normalize(src, size, box);
         }
 
-        // 边框主色：取最外两圈里不透明像素的平均色
+        // 方片图标里的“副色”：白卡/黑卡中间通常还垫着一整块品牌底色（豆包那张天蓝圆底）。
+        // 跳过和卡片底色相近的像素，统计占比最大的那种颜色；占比够大且确实是个彩色才算数，
+        // 否则（QQ 那种白卡上只有一只企鹅）返回 Empty，继续按卡片底色做底
+        private static Color PlateAlt(Bitmap bmp, Color plate)
+        {
+            try
+            {
+                Rectangle rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+                System.Drawing.Imaging.BitmapData bd = bmp.LockBits(rect,
+                    System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                try
+                {
+                    int stride = bd.Stride, w = bmp.Width, h = bmp.Height;
+                    byte[] buf = new byte[stride * h];
+                    Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+
+                    Dictionary<int, int> hist = new Dictionary<int, int>();
+                    Dictionary<int, int[]> sum = new Dictionary<int, int[]>();
+                    long total = 0;
+                    for (int y = 0; y < h; y++)
+                    {
+                        int row = y * stride;
+                        for (int x = 0; x < w; x++)
+                        {
+                            int i = row + x * 4;
+                            if (buf[i + 3] < 200) continue;
+                            int b = buf[i], g = buf[i + 1], r = buf[i + 2];
+                            if (Math.Abs(r - plate.R) + Math.Abs(g - plate.G) + Math.Abs(b - plate.B) <= 45) continue;
+                            int key = (r / 16) * 256 + (g / 16) * 16 + (b / 16);
+                            int n; hist.TryGetValue(key, out n); hist[key] = n + 1;
+                            int[] s; if (!sum.TryGetValue(key, out s)) { s = new int[3]; sum[key] = s; }
+                            s[0] += r; s[1] += g; s[2] += b;
+                            total++;
+                        }
+                    }
+                    if (total == 0) return Color.Empty;
+
+                    int bestKey = -1, bestN = 0;
+                    foreach (KeyValuePair<int, int> kv in hist)
+                        if (kv.Value > bestN) { bestN = kv.Value; bestKey = kv.Key; }
+                    if (bestKey < 0 || bestN / (double)total < 0.25) return Color.Empty;
+
+                    int[] ss = sum[bestKey];
+                    int cr = ss[0] / bestN, cg = ss[1] / bestN, cb = ss[2] / bestN;
+                    int lo = Math.Min(cr, Math.Min(cg, cb)), hi = Math.Max(cr, Math.Max(cg, cb));
+                    if (hi - lo < 35) return Color.Empty;        // 灰黑灰白不算品牌色
+                    if (hi >= 250 && lo >= 240) return Color.Empty;
+                    return Color.FromArgb(cr, cg, cb);
+                }
+                finally { bmp.UnlockBits(bd); }
+            }
+            catch { return Color.Empty; }
+        }
+
+        // 把“和卡片底色相连的那一整片底色”刷成 fill：从四边往里泛洪，只吃颜色相近的像素，
+        // 头像里的白色高光不会被误伤。然后铺一块纯色底、按 crop 取景铺满圆盘。
+        // scale 是取景缩放：小于 1 时头像会小一圈，缩出来的那一圈是同色底，看不出痕迹
+        private static Image PlateTint(Bitmap src, int size, Color plate, Color fill, Rectangle crop, float scale)
+        {
+            int w = src.Width, h = src.Height;
+            Bitmap tinted = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(tinted))
+                g.DrawImage(src, new Rectangle(0, 0, w, h), new Rectangle(0, 0, w, h), GraphicsUnit.Pixel);
+
+            Rectangle rect = new Rectangle(0, 0, w, h);
+            System.Drawing.Imaging.BitmapData bd = tinted.LockBits(rect,
+                System.Drawing.Imaging.ImageLockMode.ReadWrite, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try
+            {
+                int stride = bd.Stride;
+                byte[] buf = new byte[stride * h];
+                Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+
+                bool[] seen = new bool[w * h];
+                Stack<int> st = new Stack<int>();
+                for (int x = 0; x < w; x++) { st.Push(x); st.Push((h - 1) * w + x); }
+                for (int y = 0; y < h; y++) { st.Push(y * w); st.Push(y * w + w - 1); }
+
+                while (st.Count > 0)
+                {
+                    int p = st.Pop();
+                    if (seen[p]) continue;
+                    seen[p] = true;
+                    int x = p % w, y = p / w;
+                    int i = y * stride + x * 4;
+                    if (buf[i + 3] < 8) continue;        // 透明角：本来就该露出底色，不用刷
+                    int b = buf[i], g = buf[i + 1], r = buf[i + 2];
+                    // 从四边往里泛洪，“卡底白”和“卡里那块品牌色”都算背景（两者交界处有抗锯齿过渡，
+                    // 单认一种会在圆里留一道白弧）。人像内部的白色高光不连边，不会被吃掉
+                    int dPlate = Math.Abs(r - plate.R) + Math.Abs(g - plate.G) + Math.Abs(b - plate.B);
+                    int dFill = Math.Abs(r - fill.R) + Math.Abs(g - fill.G) + Math.Abs(b - fill.B);
+                    if (dPlate > 45 && dFill > 45) continue;
+
+                    buf[i] = (byte)fill.B; buf[i + 1] = (byte)fill.G; buf[i + 2] = (byte)fill.R; buf[i + 3] = 255;
+
+                    if (x > 0 && !seen[p - 1]) st.Push(p - 1);
+                    if (x < w - 1 && !seen[p + 1]) st.Push(p + 1);
+                    if (y > 0 && !seen[p - w]) st.Push(p - w);
+                    if (y < h - 1 && !seen[p + w]) st.Push(p + w);
+                }
+                Marshal.Copy(buf, 0, bd.Scan0, buf.Length);
+
+                // 把“和底色几乎一样”的像素全部压成同一个值：原图标底色往往带一层渐变/内发光，
+                // 直接留着，圆盘上就会看出深浅不一的圈。人像本身和底色差得远，不受影响
+                int loose = 0;
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * stride;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int i = row + x * 4;
+                        int d = Math.Abs(buf[i + 2] - fill.R) + Math.Abs(buf[i + 1] - fill.G) + Math.Abs(buf[i] - fill.B);
+                        if (d > 40) continue;
+                        buf[i] = (byte)fill.B; buf[i + 1] = (byte)fill.G; buf[i + 2] = (byte)fill.R; buf[i + 3] = 255;
+                        loose++;
+                    }
+                }
+                Marshal.Copy(buf, 0, bd.Scan0, buf.Length);
+
+                // 主体（头像/logo）的包围盒：和刚刷上的纯色底差得多的像素就是主体。
+                // 卡里那圈原本的浅蓝和 fill 几乎同色，会被一起跳过，只框住人像本身
+                int x0 = w, y0 = h, x1 = -1, y1 = -1;
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * stride;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int i = row + x * 4;
+                        if (buf[i + 3] < 160) continue;
+                        int d = Math.Abs(buf[i + 2] - fill.R) + Math.Abs(buf[i + 1] - fill.G) + Math.Abs(buf[i] - fill.B);
+                        if (d <= 45) continue;
+                        if (x < x0) x0 = x; if (x > x1) x1 = x;
+                        if (y < y0) y0 = y; if (y > y1) y1 = y;
+                    }
+                }
+                if (x1 >= x0) crop = new Rectangle(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+            }
+            finally { tinted.UnlockBits(bd); }
+
+            // 底部那一截还有多高是纯底色：人像被切成平口、下面又垫着一层底色的，就是它。
+            // 这段留着，圆盘底部就会出现“肩膀悬空、脚下一圈蓝”的怪样
+            int dip = 0;
+            {
+                System.Drawing.Imaging.BitmapData b2 = tinted.LockBits(new Rectangle(0, 0, w, h),
+                    System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                try
+                {
+                    int st2 = b2.Stride;
+                    byte[] bb = new byte[st2 * h];
+                    Marshal.Copy(b2.Scan0, bb, 0, bb.Length);
+                    for (int y = h - 1; y >= 0; y--)
+                    {
+                        int row = y * st2; bool hit = false;
+                        for (int x = 0; x < w; x++)
+                        {
+                            int i = row + x * 4;
+                            if (bb[i + 3] < 160) continue;
+                            int d = Math.Abs(bb[i + 2] - fill.R) + Math.Abs(bb[i + 1] - fill.G) + Math.Abs(bb[i] - fill.B);
+                            if (d > 40) { hit = true; break; }
+                        }
+                        if (hit) break;
+                        dip++;
+                    }
+                }
+                finally { tinted.UnlockBits(b2); }
+            }
+            // 一大半都是底色（整个卡就是一块纯色、主体在中间）就不算“平口切”，别乱挪
+            if (dip > h / 9) dip = 0;
+
+            Bitmap outBmp = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(outBmp))
+            {
+                g.Clear(fill);
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.CompositingQuality = CompositingQuality.HighQuality;
+                g.SmoothingMode = SmoothingMode.HighQuality;
+
+                // 整张卡一比一铺进圆盘（缩放只做一次），再把主体整体下移“平口的厚度”，
+                // 让切面正好落在圆盘底边上 —— 看上去就是肩/身被圆盘切掉，而不是飘在半空
+                float s = Math.Min(size / (float)w, size / (float)h);
+                float dw = w * s, dh = h * s;
+                float dx = (size - dw) / 2f, dy = dip * s;
+                g.DrawImage(tinted, new RectangleF(dx, dy, dw, dh), new RectangleF(0, 0, w, h), GraphicsUnit.Pixel);
+            }
+            tinted.Dispose();
+            return outBmp;
+        }
+
+        // 边框主色：先取四个角块的平均色（方片图标的“底色”只在角上露出来，中间都被主体盖住了），
+        // 角上取不到足够不透明像素时退回“最外两圈”的老办法
         private static Color BorderColor(Bitmap bmp)
         {
             try
             {
+                int blk = bmp.Width / 8;
+                if (blk < 8) blk = 8;
+                long cr = 0, cg = 0, cb = 0; int cn = 0;
+                int[] xs = { 0, bmp.Width - blk };
+                int[] ys = { 0, bmp.Height - blk };
+                foreach (int y0 in ys)
+                    foreach (int x0 in xs)
+                        for (int y = y0; y < y0 + blk; y++)
+                            for (int x = x0; x < x0 + blk; x++)
+                            {
+                                int argb = bmp.GetPixel(x, y).ToArgb();
+                                int al = (argb >> 24) & 0xFF;
+                                if (al < 200) continue;
+                                cb += argb & 0xFF; cg += (argb >> 8) & 0xFF; cr += (argb >> 16) & 0xFF; cn++;
+                            }
+                if (cn >= blk * blk)
+                    return Color.FromArgb((int)(cr / cn), (int)(cg / cn), (int)(cb / cn));
+
                 Rectangle rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
                 System.Drawing.Imaging.BitmapData bd = bmp.LockBits(rect,
                     System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);

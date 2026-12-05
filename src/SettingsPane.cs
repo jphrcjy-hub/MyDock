@@ -505,6 +505,119 @@ namespace MyDock
         }
     }
 
+    // 快捷键输入框：点一下进入“按下组合键”状态，按完就定型。
+    // 存的是 "Ctrl+Alt+D" 这种字符串，DockApp 那边解析后用 RegisterHotKey 注册。
+    internal class HotkeyBox : Control
+    {
+        private bool _hot;
+        private bool _cap;
+        private string _combo = "";
+
+        public event EventHandler ComboChanged;
+
+        public HotkeyBox()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint |
+                     ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            Height = 30;
+            Cursor = Cursors.Hand;
+            TabStop = true;
+            Font = new Font("Microsoft YaHei UI", 9.5f);
+        }
+
+        public string Combo
+        {
+            get { return _combo; }
+            set { _combo = value == null ? "" : value.Trim(); Invalidate(); }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Ui.Fill(g, this);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath p = Gfx.Round(r, 8))
+            {
+                using (SolidBrush b = new SolidBrush(Pal2.Input)) g.FillPath(b, p);
+                using (Pen pen = new Pen(_cap || _hot ? Pal2.Accent : Pal2.InputBorder)) g.DrawPath(pen, p);
+            }
+            string t = _cap ? "按下组合键…" : (_combo.Length == 0 ? "未设置（点击设置）" : _combo);
+            Color c = _cap ? Pal2.Accent : (_combo.Length == 0 ? Pal2.Muted : Pal2.Ink);
+            TextRenderer.DrawText(g, t, Font, new Rectangle(12, 0, Width - 20, Height), c,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hot = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hot = false; Invalidate(); }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_cap) return;
+            _cap = true;
+            Focus();
+            Invalidate();
+        }
+
+        // 进入捕获后，所有按键先过这里，方向键/Tab/回车也不会被对话框导航吃掉
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (!_cap) return base.ProcessCmdKey(ref msg, keyData);
+
+            Keys k = keyData & Keys.KeyCode;
+            Keys m = keyData & Keys.Modifiers;
+
+            if (k == Keys.Escape) { _cap = false; Invalidate(); return true; }
+            if (k == Keys.Back || k == Keys.Delete) { SetCombo(""); _cap = false; return true; }
+
+            // 只按了修饰键：继续等主键
+            if (k == Keys.ControlKey || k == Keys.ShiftKey || k == Keys.Menu ||
+                k == Keys.LWin || k == Keys.RWin || k == Keys.None) return true;
+
+            bool fn = k >= Keys.F1 && k <= Keys.F24;
+            if (m == Keys.None && !fn) { Invalidate(); return true; }   // 裸字母不收，免得误触打字
+
+            string s = "";
+            if ((m & Keys.Control) != 0) s += "Ctrl+";
+            if ((m & Keys.Alt) != 0) s += "Alt+";
+            if ((m & Keys.Shift) != 0) s += "Shift+";
+            s += KeyName(k);
+            SetCombo(s);
+            _cap = false;
+            return true;
+        }
+
+        private static string KeyName(Keys k)
+        {
+            if (k >= Keys.D0 && k <= Keys.D9) return ((char)('0' + (k - Keys.D0))).ToString();
+            if (k >= Keys.NumPad0 && k <= Keys.NumPad9) return "NumPad" + (k - Keys.NumPad0);
+            if (k >= Keys.A && k <= Keys.Z) return k.ToString();
+            switch (k)
+            {
+                case Keys.OemMinus: return "OemMinus";
+                case Keys.Oemplus: return "Oemplus";
+                case Keys.OemOpenBrackets: return "OemOpenBrackets";
+                case Keys.OemCloseBrackets: return "OemCloseBrackets";
+                case Keys.OemPipe: return "OemPipe";
+                case Keys.OemSemicolon: return "OemSemicolon";
+                case Keys.OemQuotes: return "OemQuotes";
+                case Keys.Oemcomma: return "Oemcomma";
+                case Keys.OemPeriod: return "OemPeriod";
+                case Keys.OemQuestion: return "OemQuestion";
+                case Keys.Oemtilde: return "Oemtilde";
+                default: return k.ToString();
+            }
+        }
+
+        private void SetCombo(string s)
+        {
+            _combo = s;
+            Invalidate();
+            if (ComboChanged != null) ComboChanged(this, EventArgs.Empty);
+        }
+    }
+
     internal class SelectPopup : Form
     {
         private readonly Select _owner;
@@ -611,17 +724,370 @@ namespace MyDock
         }
     }
 
-    // 不给原生滚动条的 ListBox：去掉 WS_VSCROLL，滚轮 / 方向键照旧能滚，右侧不留难看的条
-    internal class NoBarList : ListBox
+    // 图标清单：磁贴平铺（一行 6 个，自动换行，超过三行用滚轮翻行）
+    // 双击磁贴 = 从快捷栏移除；双击空白 = 打开桌面图标文件夹
+    internal class IconGrid : Control
     {
-        protected override CreateParams CreateParams
+        private const int CellH = 34;     // 一格高（图标 22 + 上下呼吸）
+        private const int Pad = 6;        // 四周留白
+        private const int Cols = 6;       // 一行几个
+        private const int IconPx = 22;    // 图标边长
+
+        private readonly List<string> _paths = new List<string>();
+        private readonly List<string> _names = new List<string>();
+        private readonly List<Image> _imgs = new List<Image>();
+        private readonly List<int> _sel = new List<int>();
+        private int _anchor = -1;         // Shift 连选起点
+        private int _top;                 // 顶部可见行
+        private int _hot = -1;            // 鼠标悬停格
+        private bool _plusHot;            // 空状态时鼠标停在大加号上
+        private readonly Font _fntSmall;
+        private Rectangle _plus = Rectangle.Empty;   // 空状态那个大加号的位置
+
+        public delegate void GridIndexHandler(object sender, int index);
+
+        public event EventHandler SelectionChanged;
+        public event GridIndexHandler ItemActivated;   // 双击到某个磁贴
+        public event EventHandler BlankActivated;      // 双击空白
+        public event EventHandler EmptyClicked;        // 空状态点了加号
+
+        public IconGrid()
         {
-            get
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
+                     ControlStyles.Selectable, true);
+            DoubleBuffered = true;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            _fntSmall = new Font("Microsoft YaHei UI", 9f);
+            TabStop = true;
+            AllowDrop = true;
+        }
+
+        public int Count { get { return _paths.Count; } }
+        public List<int> SelectedIndices { get { return _sel; } }
+        public int SelectedIndex { get { return _sel.Count == 0 ? -1 : _sel[_sel.Count - 1]; } }
+
+        private int ColW { get { int w = (Width - Pad * 2) / Cols; return w < 60 ? 60 : w; } }
+        private int RowsAll { get { return (_paths.Count + Cols - 1) / Cols; } }
+        private int RowsVis { get { int n = (Height - Pad * 2) / CellH; return n < 1 ? 1 : n; } }
+
+        // 换数据源：名字 + 图标一起重取，选择与滚动复位
+        public void SetItems(List<string> paths)
+        {
+            for (int i = 0; i < _imgs.Count; i++)
+                if (_imgs[i] != null) _imgs[i].Dispose();
+            _imgs.Clear();
+            _names.Clear();
+            _paths.Clear();
+            _sel.Clear();
+            _anchor = -1;
+            _top = 0;
+            _hot = -1;
+            foreach (string p in paths)
             {
-                CreateParams cp = base.CreateParams;
-                cp.Style &= ~0x00200000;
-                return cp;
+                _paths.Add(p);
+                string n = "";
+                try { n = Path.GetFileNameWithoutExtension(p); } catch { }
+                if (n == null || n.Length == 0)
+                {
+                    try { n = Path.GetFileName(p); } catch { }
+                }
+                if (n == null || n.Length == 0) n = p;
+                _names.Add(n);
+                _imgs.Add(LoadIcon(p));
             }
+            Invalidate();
+        }
+
+        public void SelectOnly(int i)
+        {
+            _sel.Clear();
+            if (i >= 0 && i < _paths.Count) { _sel.Add(i); _anchor = i; EnsureVisible(i); }
+            Invalidate();
+            OnSelChanged();
+        }
+
+        public void SelectAll()
+        {
+            _sel.Clear();
+            for (int i = 0; i < _paths.Count; i++) _sel.Add(i);
+            Invalidate();
+            OnSelChanged();
+        }
+
+        public void ClearSelection()
+        {
+            if (_sel.Count == 0) return;
+            _sel.Clear();
+            Invalidate();
+            OnSelChanged();
+        }
+
+        private void OnSelChanged()
+        {
+            if (SelectionChanged != null) SelectionChanged(this, EventArgs.Empty);
+        }
+
+        private void EnsureVisible(int i)
+        {
+            int row = i / Cols;
+            if (row < _top) _top = row;
+            else if (row >= _top + RowsVis) _top = row - RowsVis + 1;
+            int max = RowsAll - RowsVis;
+            if (max < 0) max = 0;
+            if (_top > max) _top = max;
+            if (_top < 0) _top = 0;
+        }
+
+        private static Image LoadIcon(string path)
+        {
+            try
+            {
+                using (Icon ico = Icon.ExtractAssociatedIcon(path))
+                {
+                    if (ico == null) return null;
+                    using (Icon big = new Icon(ico, new Size(32, 32))) return big.ToBitmap();
+                }
+            }
+            catch { return null; }
+        }
+
+        private static Rectangle Fit(Size s, Rectangle box)
+        {
+            if (s.Width <= 0 || s.Height <= 0) return box;
+            float k = (float)box.Width / s.Width;
+            float ky = (float)box.Height / s.Height;
+            if (ky < k) k = ky;
+            int w = (int)Math.Round(s.Width * k);
+            int h = (int)Math.Round(s.Height * k);
+            if (w < 1) w = 1;
+            if (h < 1) h = 1;
+            return new Rectangle(box.X + (box.Width - w) / 2, box.Y + (box.Height - h) / 2, w, h);
+        }
+
+        private int IndexAt(Point p)
+        {
+            if (_paths.Count == 0) return -1;
+            int cw = ColW;
+            if (p.X < Pad || p.X >= Pad + cw * Cols) return -1;
+            int row = (p.Y - Pad) / CellH;
+            if (row < 0 || row >= RowsVis) return -1;
+            int i = (_top + row) * Cols + (p.X - Pad) / cw;
+            if (i < 0 || i >= _paths.Count) return -1;
+            return i;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            Rectangle bg = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath sp = Gfx.Round(bg, 8))
+            {
+                using (SolidBrush b = new SolidBrush(Pal2.Input)) g.FillPath(b, sp);
+                using (Pen pen = new Pen(Pal2.InputBorder)) g.DrawPath(pen, sp);
+            }
+
+            if (_paths.Count == 0)
+            {
+                // 空状态：像网页上传框，中间一个大加号 + 两行小字提示
+                int cx = Width / 2;
+                int cy = 42;
+                _plus = new Rectangle(cx - 22, cy - 22, 44, 44);
+                Color acc = Pal2.Accent;
+                using (GraphicsPath p = Gfx.Round(_plus, 21))
+                {
+                    using (SolidBrush b = new SolidBrush(Color.FromArgb(_plusHot ? 48 : 24, acc.R, acc.G, acc.B)))
+                        g.FillPath(b, p);
+                    using (Pen pen = new Pen(acc, 1.6f)) g.DrawPath(pen, p);
+                }
+                using (Pen pen = new Pen(acc, 2.2f))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    g.DrawLine(pen, cx - 9, cy, cx + 9, cy);
+                    g.DrawLine(pen, cx, cy - 9, cx, cy + 9);
+                }
+                TextRenderer.DrawText(g, "点加号添加图标，或把文件、快捷方式直接拖进来", _fntSmall,
+                    new Rectangle(0, cy + 26, Width, 18), Pal2.Ink,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, "双击空白处 = 打开桌面图标文件夹", _fntSmall,
+                    new Rectangle(0, cy + 44, Width, 18), Pal2.Muted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.NoPrefix);
+                return;
+            }
+            _plus = Rectangle.Empty;
+            if (_plusHot) { _plusHot = false; Cursor = Cursors.Default; }
+
+            int cw = ColW;
+            int bottom = Height - Pad + 2;
+            for (int i = _top * Cols; i < _paths.Count; i++)
+            {
+                int row = i / Cols - _top;
+                int y = Pad + row * CellH;
+                if (y + CellH > bottom) break;
+                Rectangle cell = new Rectangle(Pad + (i % Cols) * cw, y, cw - 4, CellH - 2);
+                bool sel = _sel.Contains(i);
+                if (sel || i == _hot)
+                {
+                    using (GraphicsPath p = Gfx.Round(cell, 7))
+                    {
+                        if (sel)
+                        {
+                            using (SolidBrush b = new SolidBrush(Color.FromArgb(38, Pal2.Accent.R, Pal2.Accent.G, Pal2.Accent.B)))
+                                g.FillPath(b, p);
+                            using (Pen pen = new Pen(Pal2.Accent)) g.DrawPath(pen, p);
+                        }
+                        else
+                        {
+                            using (SolidBrush b = new SolidBrush(Pal2.Track)) g.FillPath(b, p);
+                        }
+                    }
+                }
+
+                Rectangle ib = new Rectangle(cell.X + 6, cell.Y + (cell.Height - IconPx) / 2, IconPx, IconPx);
+                Image img = i < _imgs.Count ? _imgs[i] : null;
+                if (img != null)
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.DrawImage(img, Fit(img.Size, ib));
+                    g.InterpolationMode = InterpolationMode.Default;
+                }
+                else
+                {
+                    using (GraphicsPath p = Gfx.Round(ib, 5))
+                    using (SolidBrush b = new SolidBrush(Pal2.Track)) g.FillPath(b, p);
+                }
+
+                int tx = ib.Right + 6;
+                int tw = cell.Right - tx - 4;
+                if (tw > 4)
+                {
+                    TextRenderer.DrawText(g, _names[i], Font,
+                        new Rectangle(tx, cell.Y, tw, cell.Height), Pal2.Ink,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                        TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                }
+            }
+
+            // 超过三行时右边给一条细滚动提示
+            if (RowsAll > RowsVis)
+            {
+                int h = Height - Pad * 2;
+                int barH = h * RowsVis / RowsAll;
+                if (barH < 18) barH = 18;
+                int barY = Pad + (h - barH) * _top / Math.Max(1, RowsAll - RowsVis);
+                Rectangle br = new Rectangle(Width - 5, barY, 3, barH);
+                using (GraphicsPath p = Gfx.Round(br, 2))
+                using (SolidBrush b = new SolidBrush(Pal2.Muted)) g.FillPath(b, p);
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (!Focused) Focus();
+            // 空状态：点大加号 = 弹「添加桌面图标」
+            if (_paths.Count == 0)
+            {
+                if (_plus.Contains(e.Location) && EmptyClicked != null) EmptyClicked(this, EventArgs.Empty);
+                return;
+            }
+            int i = IndexAt(e.Location);
+            bool ctrl = (ModifierKeys & Keys.Control) == Keys.Control;
+            bool shift = (ModifierKeys & Keys.Shift) == Keys.Shift;
+            if (i < 0)
+            {
+                if (!ctrl) ClearSelection();
+                return;
+            }
+            if (ctrl)
+            {
+                if (_sel.Contains(i)) _sel.Remove(i);
+                else { _sel.Add(i); _sel.Sort(); }
+                _anchor = i;
+            }
+            else if (shift && _anchor >= 0)
+            {
+                _sel.Clear();
+                int a = Math.Min(_anchor, i);
+                int b = Math.Max(_anchor, i);
+                for (int k = a; k <= b; k++) _sel.Add(k);
+            }
+            else
+            {
+                _sel.Clear();
+                _sel.Add(i);
+                _anchor = i;
+            }
+            Invalidate();
+            OnSelChanged();
+        }
+
+        protected override void OnDoubleClick(EventArgs e)
+        {
+            base.OnDoubleClick(e);
+            int i = IndexAt(PointToClient(Cursor.Position));
+            if (i >= 0)
+            {
+                if (ItemActivated != null) ItemActivated(this, i);
+            }
+            else if (BlankActivated != null) BlankActivated(this, EventArgs.Empty);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            bool ph = _paths.Count == 0 && _plus.Contains(e.Location);
+            if (ph != _plusHot)
+            {
+                _plusHot = ph;
+                Cursor = ph ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+            }
+            if (_paths.Count == 0) return;
+            int i = IndexAt(e.Location);
+            if (i != _hot) { _hot = i; Invalidate(); }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_plusHot) { _plusHot = false; Cursor = Cursors.Default; Invalidate(); }
+            if (_hot != -1) { _hot = -1; Invalidate(); }
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            int max = RowsAll - RowsVis;
+            if (max <= 0) { base.OnMouseWheel(e); return; }
+            int t = _top + (e.Delta > 0 ? -1 : 1);
+            if (t < 0) t = 0;
+            if (t > max) t = max;
+            if (t != _top) { _top = t; Invalidate(); }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            int n = _paths.Count;
+            if (n == 0) return;
+            if (e.Control && e.KeyCode == Keys.A) { SelectAll(); e.Handled = true; return; }
+            int cur = SelectedIndex;
+            if (cur < 0) cur = 0;
+            int nx = cur;
+            if (e.KeyCode == Keys.Left) nx = cur - 1;
+            else if (e.KeyCode == Keys.Right) nx = cur + 1;
+            else if (e.KeyCode == Keys.Up) nx = cur - Cols;
+            else if (e.KeyCode == Keys.Down) nx = cur + Cols;
+            else if (e.KeyCode == Keys.Home) nx = 0;
+            else if (e.KeyCode == Keys.End) nx = n - 1;
+            else return;
+            if (nx < 0) nx = 0;
+            if (nx >= n) nx = n - 1;
+            SelectOnly(nx);
+            e.Handled = true;
         }
     }
 
@@ -641,9 +1107,11 @@ namespace MyDock
         private readonly Label _lblGapVal;
         private readonly Slider _slAlpha;
         private readonly Label _lblAlphaVal;
-        private readonly FlatCheck _ckGlass;
+        private readonly Slider _slHover;      // 悬停多久才呼出
+        private readonly Label _lblHoverVal;
+        private readonly Select _cbZ;          // 窗口层级
+        private readonly HotkeyBox _hk;        // 全局快捷键
         private readonly Card _cardLook;
-        private readonly Card _cardMon;
         private readonly Card _cardItems;
         private readonly Select _cbMon;
         private readonly List<string> _monKeys = new List<string>();
@@ -659,10 +1127,11 @@ namespace MyDock
         private readonly FlatCheck _ckAuto;
         private readonly FlatCheck _ckHide;      // 隐藏系统任务栏
         private readonly FlatCheck _ckNoHide;    // 取消自动隐藏（常驻显示）
+        private readonly FlatCheck _ckMaxHk;     // 有窗口最大化/全屏时，只认热键
         private readonly Panel _pathBox;
         private readonly TextBox _tbDesktop;
-        private readonly ListBox _listItems;
-        private readonly Panel _listBox;
+        private readonly IconGrid _listItems;
+        private readonly Label _lblListTip;   // 磁贴上方的说明，空状态时隐藏
         private bool _ready;      // 控件全部建好之后才允许重算白条上限
         private int _bgMode = 1;  // 跟随快捷栏的背景选择（黑/白/跟随系统），与透明度无关
         private System.Windows.Forms.Timer _dlgTimer;   // 系统对话框弹出期间，帮它把标题栏刷成跟随系统主题
@@ -673,17 +1142,38 @@ namespace MyDock
 
         private static readonly int[] Sizes = new int[] { 32, 40, 48, 64 };
         private static readonly string[] SizeNames = new string[] { "小", "中", "大", "超大" };
-        private static readonly string[] BgNames = new string[] { "黑色", "白色", "跟随系统", "macOS" };
+        private static readonly string[] BgNames = new string[] { "黑色", "白色", "跟随系统" };
 
         public event EventHandler Changed;
+        public event EventHandler ApplyNow;   // 点了「应用」：立刻保存生效，但不关窗
 
         public bool AutoStart { get { return _ckAuto != null && _ckAuto.Checked; } }
         public bool HideTaskbar { get { return _ckHide != null && _ckHide.Checked; } }
         public bool NoHide { get { return _ckNoHide != null && _ckNoHide.Checked; } }
+        public bool MaxHotkey { get { return _ckMaxHk != null && _ckMaxHk.Checked; } }
         public bool AutoUpdate { get { return _ckUpd != null && _ckUpd.Checked; } }
         public int Gap { get { return _slGap == null ? 6 : _slGap.Value; } }
         public int BarPct { get { return _slBar == null ? 50 : _slBar.Value; } }
-        public int AlphaPct { get { return (_slAlpha == null || !_ckGlass.Checked) ? 0 : _slAlpha.Value; } }
+        public int AlphaPct { get { return _slAlpha == null ? 0 : _slAlpha.Value; } }
+
+        // 悬停呼出延迟（毫秒）：停到白条上满这么久才展开图标排
+        public int HoverMs { get { return _slHover == null ? 600 : _slHover.Value; } }
+
+        // 窗口层级：auto / top / bottom
+        public string ZMode
+        {
+            get
+            {
+                if (_cbZ == null) return "auto";
+                int i = _cbZ.SelectedIndex;
+                if (i == 1) return "top";
+                if (i == 2) return "bottom";
+                return "auto";
+            }
+        }
+
+        // 全局快捷键：空字符串 = 不启用
+        public string Hotkey { get { return _hk == null ? "" : _hk.Combo; } }
 
         public int IconSize
         {
@@ -722,12 +1212,12 @@ namespace MyDock
             }
         }
 
-        public SettingsForm(string desktopDir, string itemsDir, int iconSize, int bgMode, int barPct, int gap, List<string> itemPaths, bool autoStart, Func<int, int, int, int> maxBarPct, int alphaPct, bool hideTaskbar, bool noHide, string monitor, bool autoUpdate, RelInfo known)
+        public SettingsForm(string desktopDir, string itemsDir, int iconSize, int bgMode, int barPct, int gap, List<string> itemPaths, bool autoStart, Func<int, int, int, int> maxBarPct, int alphaPct, bool hideTaskbar, bool noHide, string monitor, bool autoUpdate, RelInfo known, int hoverMs, string zMode, string hotkey, bool maxHotkey)
         {
             _desktop = desktopDir;
             _items = itemsDir;
             _maxBar = maxBarPct;
-            _bgMode = (bgMode < 0 || bgMode > 3) ? 1 : bgMode;
+            _bgMode = (bgMode < 0 || bgMode > 2) ? 1 : bgMode;
             SysDark.Enable();
 
             Text = "快捷栏设置";
@@ -736,7 +1226,7 @@ namespace MyDock
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(760, 836);
+            ClientSize = new Size(760, 1010);
             Font = new Font("Microsoft YaHei UI", 9f);
             // 不全程置顶：只在弹出时激活到最前，点到别的窗口就正常让位
             TopMost = false;
@@ -773,7 +1263,7 @@ namespace MyDock
             Label sub = new Label();
             sub.AutoSize = false;
             sub.Bounds = new Rectangle(28, 44, 700, 20);
-            sub.Text = "改动会实时预览到快捷栏；确定 = 保存，取消 = 还原成打开前的样子";
+            sub.Text = "改动会实时预览到快捷栏；应用 = 先存下不关窗，确定 = 保存并关闭，取消 = 还原成打开时（或上次应用）的样子";
             sub.Tag = "muted";
             Controls.Add(sub);
 
@@ -781,7 +1271,7 @@ namespace MyDock
             // 两列固定网格：标签列 24~84，控件列 92 起；第二列 372 / 444。
             // 上下两行的标签、控件左边缘、控件宽度完全对齐。
             _cardLook = new Card();
-            _cardLook.Bounds = new Rectangle(20, 72, 720, 156);
+            _cardLook.Bounds = new Rectangle(20, 72, 720, 202);
             Controls.Add(_cardLook);
 
             Label sizeLabel = MakeLabel("图标大小", 24, 17, 64);
@@ -815,7 +1305,7 @@ namespace MyDock
             _cbBg = new Select();
             _cbBg.Bounds = new Rectangle(444, 12, 196, 32);
             foreach (string s in BgNames) _cbBg.Items.Add(s);
-            _cbBg.SelectedIndex = (bgMode < 0 || bgMode > 3) ? 1 : bgMode;
+            _cbBg.SelectedIndex = (bgMode < 0 || bgMode > 2) ? 1 : bgMode;
             _cbBg.SelectedIndexChanged += delegate
             {
                 _bgMode = BgStyle;
@@ -846,13 +1336,14 @@ namespace MyDock
             _lblBarVal.Tag = "muted";
             _cardLook.Controls.Add(_lblBarVal);
 
-            Label gapLabel = MakeLabel("图标间距", 372, 63, 64);
+            // 第三行（左侧）：图标间距
+            Label gapLabel = MakeLabel("图标间距", 24, 109, 64);
             _cardLook.Controls.Add(gapLabel);
 
             _slGap = new Slider();
             _slGap.Minimum = 0;
             _slGap.Maximum = 24;
-            _slGap.Bounds = new Rectangle(444, 64, 196, 24);
+            _slGap.Bounds = new Rectangle(92, 110, 196, 24);
             _slGap.Value = Math.Max(0, Math.Min(24, gap));
             _slGap.ValueChanged += delegate
             {
@@ -864,21 +1355,21 @@ namespace MyDock
 
             _lblGapVal = new Label();
             _lblGapVal.AutoSize = false;
-            _lblGapVal.Bounds = new Rectangle(648, 64, 60, 24);
+            _lblGapVal.Bounds = new Rectangle(296, 110, 60, 24);
             _lblGapVal.Text = _slGap.Value + " px";
             _lblGapVal.Tag = "muted";
             _cardLook.Controls.Add(_lblGapVal);
 
-            // 第三行：整条栏的透明度（横跨两列）
-            Label alphaLabel = MakeLabel("透明度", 24, 109, 64);
+            // 第四行（左侧）：透明度。0 = 纯色实心，100 = 背景完全透明，一根滑条说清，不再另配勾选
+            Label alphaLabel = MakeLabel("透明度", 24, 155, 64);
             _cardLook.Controls.Add(alphaLabel);
 
             _slAlpha = new Slider();
-            _slAlpha.Minimum = 50;
+            _slAlpha.Minimum = 0;
             _slAlpha.Maximum = 100;
             _slAlpha.Step = 1;   // 透明度 1% 一档，拖起来更细腻
-            _slAlpha.Bounds = new Rectangle(92, 110, 196, 24);
-            _slAlpha.Value = alphaPct < 50 ? 50 : (alphaPct > 100 ? 100 : alphaPct);
+            _slAlpha.Bounds = new Rectangle(92, 156, 196, 24);
+            _slAlpha.Value = alphaPct < 0 ? 0 : (alphaPct > 100 ? 100 : alphaPct);
             _slAlpha.ValueChanged += delegate
             {
                 SyncAlphaUi();
@@ -888,33 +1379,87 @@ namespace MyDock
 
             _lblAlphaVal = new Label();
             _lblAlphaVal.AutoSize = false;
-            _lblAlphaVal.Bounds = new Rectangle(296, 110, 56, 24);
+            _lblAlphaVal.Bounds = new Rectangle(296, 156, 56, 24);
             _lblAlphaVal.Tag = "muted";
             _cardLook.Controls.Add(_lblAlphaVal);
+            SyncAlphaUi();
             Log.Write("settings open alpha=" + alphaPct + " slider=" + _slAlpha.Value + " bg=" + bgMode);
 
-            // 勾选后才应用透明度；取消勾选 = 纯色背景（完全不透明）
-            _ckGlass = new FlatCheck();
-            _ckGlass.Text = "应用透明度（取消勾选 = 纯色背景）";
-            _ckGlass.Bounds = new Rectangle(372, 104, 320, 30);
-            _ckGlass.Checked = alphaPct > 0;
-            _ckGlass.CheckedChanged += delegate
+            // ---------------------------------------------------------- 卡片二：呼出与窗口
+            Card cardPop = new Card();
+            cardPop.Bounds = new Rectangle(20, 288, 720, 258);
+            Controls.Add(cardPop);
+
+            cardPop.Controls.Add(MakeLabel("悬停呼出", 24, 17, 64));
+
+            _slHover = new Slider();
+            _slHover.Minimum = 0;
+            _slHover.Maximum = 2000;
+            _slHover.Step = 100;
+            _slHover.Bounds = new Rectangle(92, 18, 196, 24);
+            _slHover.Value = Math.Max(0, Math.Min(2000, hoverMs));
+            _lblHoverVal = new Label();
+            _lblHoverVal.AutoSize = false;
+            _lblHoverVal.Bounds = new Rectangle(296, 18, 76, 24);
+            _lblHoverVal.Tag = "muted";
+            _lblHoverVal.Text = HoverText();
+            _slHover.ValueChanged += delegate
             {
-                SyncAlphaUi();
+                _lblHoverVal.Text = HoverText();
                 RaiseChanged();
             };
-            _cardLook.Controls.Add(_ckGlass);
-            SyncAlphaUi();
+            cardPop.Controls.Add(_slHover);
+            cardPop.Controls.Add(_lblHoverVal);
 
-            // ---------------------------------------------------------- 卡片二：显示器
-            _cardMon = new Card();
-            _cardMon.Bounds = new Rectangle(20, 240, 720, 84);
-            Controls.Add(_cardMon);
+            cardPop.Controls.Add(MakeLabel("窗口层级", 372, 17, 64));
 
-            _cardMon.Controls.Add(MakeLabel("显示器", 24, 14, 64));
+            _cbZ = new Select();
+            _cbZ.Bounds = new Rectangle(444, 12, 196, 32);
+            _cbZ.Items.Add("活动置顶");
+            _cbZ.Items.Add("始终置顶");
+            _cbZ.Items.Add("置底（不挡窗口）");
+            int zi = 0;
+            if (string.Equals(zMode, "top", StringComparison.OrdinalIgnoreCase)) zi = 1;
+            else if (string.Equals(zMode, "bottom", StringComparison.OrdinalIgnoreCase)) zi = 2;
+            _cbZ.SelectedIndex = zi;
+            _cbZ.SelectedIndexChanged += delegate { RaiseChanged(); };
+            cardPop.Controls.Add(_cbZ);
+
+            Label popHint = MakeLabel("活动置顶 = 呼出时浮到最前、收起后归到壁纸层；置底 = 任何窗口都在它前面", 92, 56, 600);
+            popHint.Tag = "muted";
+            cardPop.Controls.Add(popHint);
+
+            // 全局快捷键：全屏 / 置底时鼠标贴边叫不出来，用热键直接把图标排拉出来
+            cardPop.Controls.Add(MakeLabel("全局热键", 24, 158, 64));
+
+            _hk = new HotkeyBox();
+            _hk.Bounds = new Rectangle(92, 154, 196, 30);
+            _hk.Combo = hotkey;
+            _hk.ComboChanged += delegate { RaiseChanged(); };
+            cardPop.Controls.Add(_hk);
+
+            Label hkHint = MakeLabel("点击后按下组合键修改，Del 键 = 不启用", 300, 158, 380);
+            hkHint.Tag = "muted";
+            cardPop.Controls.Add(hkHint);
+
+            Label hkHint2 = MakeLabel("全屏游戏或窗口挡住时，按一下就能把快捷栏直接叫到最前面", 92, 190, 600);
+            hkHint2.Tag = "muted";
+            cardPop.Controls.Add(hkHint2);
+
+            // 严格模式：前台有任何最大化 / 全屏 / 全屏窗口化（无边框铺满）的窗口时，
+            // 鼠标贴边连白条都不出，只能按热键——彻底告别“点窗口边缘把栏叫出来”
+            _ckMaxHk = new FlatCheck();
+            _ckMaxHk.Text = "窗口最大化 / 全屏时只用热键呼出（贴边不自动弹出）";
+            _ckMaxHk.Bounds = new Rectangle(92, 216, 600, 28);
+            _ckMaxHk.Checked = maxHotkey;
+            _ckMaxHk.CheckedChanged += delegate { RaiseChanged(); };
+            cardPop.Controls.Add(_ckMaxHk);
+
+            // ---------------------------------------------------------- 显示器（并进同卡片）
+            cardPop.Controls.Add(MakeLabel("显示器", 24, 92, 64));
 
             _cbMon = new Select();
-            _cbMon.Bounds = new Rectangle(92, 10, 306, 32);
+            _cbMon.Bounds = new Rectangle(92, 88, 306, 32);
 
             // 编号规则和 DockApp.ScreenList() 保持一致：1 号是主显示器，其余按从左到右排
             Screen prim = Screen.PrimaryScreen;
@@ -944,22 +1489,22 @@ namespace MyDock
             if (monitor != null && string.Equals(monitor, "all", StringComparison.OrdinalIgnoreCase)) selIdx = list.Count + 1;
             _cbMon.SelectedIndex = selIdx < _cbMon.Items.Count ? selIdx : 0;
             _cbMon.SelectedIndexChanged += delegate { RaiseChanged(); };
-            _cardMon.Controls.Add(_cbMon);
+            cardPop.Controls.Add(_cbMon);
 
-            Label monHint = MakeLabel("选中某块屏 = 在该屏居中；「全部」= 多屏拼成一整块后整体居中", 92, 48, 600);
+            Label monHint = MakeLabel("选中某块屏 = 在该屏居中；「全部」= 多屏拼成一整块后整体居中", 92, 126, 600);
             monHint.Tag = "muted";
-            _cardMon.Controls.Add(monHint);
+            cardPop.Controls.Add(monHint);
 
-            // ---------------------------------------------------------- 卡片三：图标清单
+            // ---------------------------------------------------------- 卡片四：图标清单
             _cardItems = new Card();
-            _cardItems.Bounds = new Rectangle(20, 336, 720, 266);
+            _cardItems.Bounds = new Rectangle(20, 560, 720, 266);
             Controls.Add(_cardItems);
 
             Label pathLabel = MakeLabel("桌面目录", 20, 22, 64);
             _cardItems.Controls.Add(pathLabel);
 
             _pathBox = new Panel();
-            _pathBox.Bounds = new Rectangle(92, 17, 306, 32);
+            _pathBox.Bounds = new Rectangle(92, 17, 420, 32);
             _pathBox.Paint += PaintPathBox;
             _pathBox.MouseEnter += delegate { _hotPath = true; _pathBox.Invalidate(); };
             _pathBox.MouseLeave += delegate { _hotPath = false; _pathBox.Invalidate(); };
@@ -967,14 +1512,14 @@ namespace MyDock
 
             _tbDesktop = new TextBox();
             _tbDesktop.BorderStyle = BorderStyle.None;
-            _tbDesktop.Bounds = new Rectangle(11, 8, 284, 18);
+            _tbDesktop.Bounds = new Rectangle(11, 8, 398, 18);
             _tbDesktop.Text = _desktop;
             _tbDesktop.Leave += delegate { ApplyDesktopText(); };
             _pathBox.Controls.Add(_tbDesktop);
 
             FlatBtn browse = new FlatBtn();
             browse.Text = "选择文件夹";
-            browse.Bounds = new Rectangle(412, 17, 96, 32);
+            browse.Bounds = new Rectangle(520, 17, 96, 32);
             browse.Click += delegate
             {
                 using (FolderBrowserDialog d = new FolderBrowserDialog())
@@ -995,50 +1540,25 @@ namespace MyDock
             };
             _cardItems.Controls.Add(browse);
 
-            FlatBtn addDesk = new FlatBtn();
-            addDesk.Text = "添加桌面图标";
-            addDesk.Bounds = new Rectangle(514, 17, 118, 32);
-            addDesk.Click += delegate { AddDesktopIcons(); };
-            _cardItems.Controls.Add(addDesk);
+            // 加图标只留一个入口：空状态的大加号 / 直接往磁贴区拖文件（不再单独放「添加桌面图标」按钮）
+            // 有图标时显示在磁贴上方；空的时候收起来，让空状态的大加号自己说话
+            _lblListTip = MakeLabel("快捷栏里的图标（双击图标 = 从快捷栏移除；双击空白 = 打开桌面图标文件夹；也可以把文件拖进来）", 20, 60, 690);
+            _cardItems.Controls.Add(_lblListTip);
 
-            Label listLabel = MakeLabel("快捷栏里的图标（双击名字 = 删除；双击空白 = 打开桌面图标文件夹；也可以把文件拖进来）", 20, 60, 690);
-            _cardItems.Controls.Add(listLabel);
-
-            _listBox = new Panel();
-            _listBox.Bounds = new Rectangle(18, 86, 684, 124);
-            _listBox.Paint += PaintListBox;
-            _cardItems.Controls.Add(_listBox);
-
-            _listItems = new NoBarList();
-            _listItems.Bounds = new Rectangle(8, 10, 668, 104);
-            _listItems.BorderStyle = BorderStyle.None;
-            _listItems.DrawMode = DrawMode.OwnerDrawFixed;
-            _listItems.ItemHeight = 26;
-            _listItems.Font = new Font("Microsoft YaHei UI", 9.5f);
-            _listItems.SelectionMode = SelectionMode.MultiExtended;
-            _listItems.IntegralHeight = false;
-            _listItems.HorizontalScrollbar = false;
-            _listItems.AllowDrop = true;
-            _listItems.DrawItem += delegate(object s, DrawItemEventArgs e2) { DrawListItem(e2); };
+            // 平铺磁贴：一行 6 个、最多三行一口气看全，超出的用滚轮翻行
+            _listItems = new IconGrid();
+            _listItems.Bounds = new Rectangle(18, 86, 684, 124);
+            _listItems.ItemActivated += delegate(object s, int idx)
+            {
+                _listItems.SelectOnly(idx);
+                RemoveSelected();
+            };
+            // 双击空白 = 打开桌面图标文件夹（沿用文件夹的习惯）
+            _listItems.BlankActivated += delegate { OpenDesktopFolder(); };
+            _listItems.EmptyClicked += delegate { AddDesktopIcons(); };
             _listItems.KeyDown += delegate(object s, KeyEventArgs e2)
             {
-                if (e2.KeyCode == Keys.Delete) RemoveSelected();
-            };
-            _listItems.DoubleClick += delegate
-            {
-                // 像文件夹一样：只有双击“名字”才删；双击空白处打开桌面图标文件夹
-                Point pt = _listItems.PointToClient(Cursor.Position);
-                int idx = _listItems.IndexFromPoint(pt);
-                bool onName = false;
-                if (idx >= 0 && idx < _listItems.Items.Count)
-                {
-                    Rectangle rr = _listItems.GetItemRectangle(idx);
-                    string t = _listItems.Items[idx].ToString();
-                    int tw = TextRenderer.MeasureText(t, _listItems.Font).Width;
-                    onName = pt.X >= rr.X + 16 && pt.X <= rr.X + 16 + tw;
-                }
-                if (onName) { RemoveSelected(); return; }
-                OpenDesktopFolder();
+                if (e2.KeyCode == Keys.Delete) { RemoveSelected(); e2.Handled = true; }
             };
             _listItems.DragEnter += delegate(object s, DragEventArgs e2)
             {
@@ -1050,34 +1570,9 @@ namespace MyDock
                 string[] fs = (string[])e2.Data.GetData(DataFormats.FileDrop);
                 if (fs != null) AddPaths(fs);
             };
-            _listBox.Controls.Add(_listItems);
+            _cardItems.Controls.Add(_listItems);
 
             _listItems.MouseEnter += delegate { if (!_tbDesktop.Focused && !_listItems.Focused) _listItems.Focus(); };
-
-            // 没有原生滚动条了，滚轮自己接管：一格两行，滚到头就停住
-            _listItems.MouseWheel += delegate(object s, MouseEventArgs e2)
-            {
-                HandledMouseEventArgs hm = e2 as HandledMouseEventArgs;
-                if (hm != null) hm.Handled = true;
-                int cnt = _listItems.Items.Count;
-                int vis = Math.Max(1, _listItems.Height / _listItems.ItemHeight);
-                int maxTop = Math.Max(0, cnt - vis);
-                if (maxTop <= 0) return;
-                int step = e2.Delta > 0 ? -2 : 2;
-                int t = _listItems.TopIndex + step;
-                if (t < 0) t = 0;
-                if (t > maxTop) t = maxTop;
-                _listItems.TopIndex = t;
-            };
-
-            // 列表不再显示任何滚动条：去掉原生 WS_VSCROLL 样式，滚轮 / 方向键照样能滚
-            _listItems.HandleCreated += delegate
-            {
-                int st = GetWindowLong(_listItems.Handle, -16);
-                SetWindowLong(_listItems.Handle, -16, st & ~0x00200000);
-                SetWindowPos(_listItems.Handle, IntPtr.Zero, 0, 0, 0, 0,
-                    0x0002 | 0x0001 | 0x0004 | 0x0020 /*NOMOVE|NOSIZE|NOZORDER|FRAMECHANGED*/);
-            };
 
 
             FlatBtn all = new FlatBtn();
@@ -1106,7 +1601,7 @@ namespace MyDock
 
             // ---------------------------------------------------------- 卡片四：版本与更新
             _cardUpd = new Card();
-            _cardUpd.Bounds = new Rectangle(20, 614, 720, 104);
+            _cardUpd.Bounds = new Rectangle(20, 840, 720, 104);
             Controls.Add(_cardUpd);
 
             _cardUpd.Controls.Add(MakeLabel("当前版本", 24, 16, 64));
@@ -1156,37 +1651,47 @@ namespace MyDock
                 else if (known.Ok) _lblUpd.Text = "已是最新版本（v" + Upd.Ver + "）";
             }
 
-            // ---------------------------------------------------------- 底部
+            // ---------------------------------------------------------- 右列勾选（左列全是滑条，右列全是开关，一眼分得清）
             _ckAuto = new FlatCheck();
             _ckAuto.Text = "开机自动启动";
-            _ckAuto.Bounds = new Rectangle(24, 730, 150, 26);
+            _ckAuto.Bounds = new Rectangle(444, 60, 240, 28);
             _ckAuto.Checked = autoStart;
-            Controls.Add(_ckAuto);
+            _cardLook.Controls.Add(_ckAuto);
 
             // 隐藏系统任务栏：把屏幕底边整条让给快捷栏，并把工作区撑满
             _ckHide = new FlatCheck();
             _ckHide.Text = "隐藏系统任务栏";
-            _ckHide.Bounds = new Rectangle(186, 730, 176, 26);
+            _ckHide.Bounds = new Rectangle(444, 106, 240, 28);
             _ckHide.Checked = hideTaskbar;
-            Controls.Add(_ckHide);
+            _cardLook.Controls.Add(_ckHide);
 
             // 取消自动隐藏：快捷栏常驻，不再跟着鼠标滑进滑出
             _ckNoHide = new FlatCheck();
             _ckNoHide.Text = "取消自动隐藏（常驻）";
-            _ckNoHide.Bounds = new Rectangle(374, 730, 236, 26);
+            _ckNoHide.Bounds = new Rectangle(444, 152, 240, 28);
             _ckNoHide.Checked = noHide;
-            Controls.Add(_ckNoHide);
+            _cardLook.Controls.Add(_ckNoHide);
+
+            // 应用：立即按当前设置保存并生效，窗口不关，方便边看快捷栏边调
+            FlatBtn apply = new FlatBtn();
+            apply.Text = "应用";
+            apply.Bounds = new Rectangle(436, 960, 96, 34);
+            apply.Click += delegate
+            {
+                if (ApplyNow != null) ApplyNow(this, EventArgs.Empty);
+            };
+            Controls.Add(apply);
 
             FlatBtn cancel = new FlatBtn();
             cancel.Text = "取消";
-            cancel.Bounds = new Rectangle(540, 790, 96, 34);
+            cancel.Bounds = new Rectangle(540, 960, 96, 34);
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             Controls.Add(cancel);
 
             FlatBtn ok = new FlatBtn();
             ok.Text = "确定";
             ok.Accent = true;
-            ok.Bounds = new Rectangle(646, 790, 96, 34);
+            ok.Bounds = new Rectangle(646, 960, 96, 34);
             ok.Click += delegate { DialogResult = DialogResult.OK; Close(); };
             Controls.Add(ok);
 
@@ -1208,12 +1713,6 @@ namespace MyDock
         private static extern bool ReleaseCapture();
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr h, int msg, int w, int l);
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        private static extern int GetWindowLong(IntPtr h, int idx);
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        private static extern int SetWindowLong(IntPtr h, int idx, int val);
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
 
         private void DragWindow()
         {
@@ -1286,7 +1785,7 @@ namespace MyDock
             return l;
         }
 
-        // ---------------------------------------------------------- 自绘：输入框 / 列表容器
+        // ---------------------------------------------------------- 自绘：输入框
         private void PaintPathBox(object sender, PaintEventArgs e)
         {
             Graphics g = e.Graphics;
@@ -1299,49 +1798,13 @@ namespace MyDock
             }
         }
 
-        private void PaintListBox(object sender, PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            Rectangle r = new Rectangle(0, 0, _listBox.Width - 1, _listBox.Height - 1);
-            using (GraphicsPath p = Gfx.Round(r, 8))
-            {
-                using (SolidBrush b = new SolidBrush(Pal2.Input)) g.FillPath(b, p);
-                using (Pen pen = new Pen(Pal2.InputBorder)) g.DrawPath(pen, p);
-            }
-
-        }
-
-
-        private void DrawListItem(DrawItemEventArgs e)
-        {
-            if (e.Index < 0) return;
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            bool sel = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
-            Rectangle r = e.Bounds;
-            using (SolidBrush b = new SolidBrush(Pal2.Input)) g.FillRectangle(b, r);
-            if (sel)
-            {
-                Rectangle rr = new Rectangle(r.X + 6, r.Y + 2, r.Width - 12, r.Height - 4);
-                using (GraphicsPath p = Gfx.Round(rr, 7))
-                using (SolidBrush b = new SolidBrush(Color.FromArgb(34, Pal2.Accent.R, Pal2.Accent.G, Pal2.Accent.B)))
-                    g.FillPath(b, p);
-            }
-            string t = _listItems.Items[e.Index].ToString();
-            TextRenderer.DrawText(g, t, _listItems.Font, new Rectangle(r.X + 16, r.Y, r.Width - 28, r.Height),
-                Pal2.Ink,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-        }
-
         // ---------------------------------------------------------- 主题
         private void SyncAlphaUi()
         {
             if (_slAlpha == null || _lblAlphaVal == null) return;
-            _slAlpha.Enabled = _ckGlass.Checked;
-            _lblAlphaVal.Text = _ckGlass.Checked ? _slAlpha.Value + "%" : "纯色";
+            _lblAlphaVal.Text = _slAlpha.Value <= 0 ? "纯色" : _slAlpha.Value + "%";
             _lblAlphaVal.Invalidate();
-            if (_slAlpha != null) _slAlpha.Invalidate();
+            _slAlpha.Invalidate();
         }
 
         // 设置界面用哪套配色：黑色 → 深色，白色 → 浅色，跟随系统 → 看系统
@@ -1383,8 +1846,7 @@ namespace MyDock
 
             if (_tbDesktop != null) { _tbDesktop.BackColor = Pal2.Input; _tbDesktop.ForeColor = Pal2.Ink; }
             if (_pathBox != null) _pathBox.Invalidate();
-            if (_listItems != null) { _listItems.BackColor = Pal2.Input; _listItems.ForeColor = Pal2.Ink; _listItems.Invalidate(); }
-            if (_listBox != null) _listBox.Invalidate();
+            if (_listItems != null) _listItems.Invalidate();
 
             foreach (Control c in Controls)
             {
@@ -1519,9 +1981,8 @@ namespace MyDock
 
         private void SelectAll()
         {
-            if (_listItems.Items.Count == 0) return;
-            _listItems.SelectedIndex = -1;
-            for (int i = 0; i < _listItems.Items.Count; i++) _listItems.SetSelected(i, true);
+            if (_listItems.Count == 0) return;
+            _listItems.SelectAll();
         }
 
         private void ApplyDesktopText()
@@ -1603,7 +2064,7 @@ namespace MyDock
             }
             if (!any) return;
             RefreshList();
-            _listItems.SelectedIndex = _listItems.Items.Count - 1;
+            _listItems.SelectOnly(_paths.Count - 1);
             RaiseChanged();
         }
 
@@ -1626,8 +2087,8 @@ namespace MyDock
             del.Sort();
             for (int i = del.Count - 1; i >= 0; i--) _paths.RemoveAt(del[i]);
             RefreshList();
-            if (_listItems.Items.Count > 0)
-                _listItems.SelectedIndex = Math.Min(del[0], _listItems.Items.Count - 1);
+            if (_paths.Count > 0)
+                _listItems.SelectOnly(Math.Min(del[0], _paths.Count - 1));
             RaiseChanged();
         }
 
@@ -1640,21 +2101,16 @@ namespace MyDock
             _paths[i] = _paths[j];
             _paths[j] = tmp;
             RefreshList();
-            _listItems.SelectedIndex = j;
+            _listItems.SelectOnly(j);
             RaiseChanged();
         }
 
         private void RefreshList()
         {
-            _listItems.BeginUpdate();
-            _listItems.Items.Clear();
-            foreach (string p in _paths)
-            {
-                string n = Path.GetFileNameWithoutExtension(p);
-                if (n == null || n.Length == 0) n = Path.GetFileName(p);
-                _listItems.Items.Add(n);
-            }
-            _listItems.EndUpdate();
+            // 名字、图标都由磁贴自己取，这里只把路径丢过去
+            _listItems.SetItems(_paths);
+            // 空的时候收掉上方那行说明，提示交给空状态的大加号
+            if (_lblListTip != null) _lblListTip.Visible = _paths.Count > 0;
         }
 
         // 白条长度上限跟着图标数量/尺寸/间距走：最多和图标那一排一样长
@@ -1680,6 +2136,16 @@ namespace MyDock
             _slBar.Maximum = mx;
             if (_slBar.Value > mx) _slBar.Value = mx;
             if (_lblBarVal != null) _lblBarVal.Text = BarText() + "%";
+        }
+
+        // 毫秒转成人看的秒数：0 = 立刻，其余保留一位小数
+        private string HoverText()
+        {
+            if (_slHover == null) return "0.6 秒";
+            int v = _slHover.Value;
+            if (v <= 0) return "立刻";
+            double sec = v / 1000.0;
+            return sec.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " 秒";
         }
     }
 }
